@@ -3,8 +3,10 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import privacy
 from privacy import contains_known_secret, known_secret_values, safe_command, safe_path, safe_text, sensitive_input
 
 
@@ -129,6 +131,258 @@ class DotenvTests(unittest.TestCase):
             env.write_bytes(b"x" * (256 * 1024 + 1))
             with self.assertRaises(ValueError):
                 known_secret_values(root)
+
+
+def _write_tree(root, files):
+    for name, text in files.items():
+        path = Path(root) / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+
+
+class NestedDotenvTests(unittest.TestCase):
+    def test_root_and_nested_package_files_form_one_closure(self):
+        with tempfile.TemporaryDirectory() as directory:  # not a Git checkout
+            _write_tree(directory, {
+                ".env": "APP_ENV=local\nSITE=sunflower\n",
+                "packages/web/.env.local": "GREETING=thyme\n",
+                "packages/web/src/ui/.env.test": "export FLAVOR='mint'\n",
+                "packages/web/src/index.ts": "export const label = 'plain';\n",
+            })
+            values = known_secret_values(directory)
+            self.assertTrue({"local", "sunflower", "thyme", "mint"} <= values)
+            self.assertNotIn("plain", values)
+            for text in ("Remember thyme", "The label is mint.", "APP_ENV is local here"):
+                self.assertTrue(sensitive_input(text, values), text)
+            self.assertFalse(sensitive_input("Keep the label plain.", values))
+
+    def test_short_word_boundary(self):
+        values = frozenset({"local", "ab", "marmalade"})
+        self.assertFalse(contains_known_secret("Keep localization strings in the locales folder", values))
+        self.assertFalse(contains_known_secret("Use abstract types and a locally cached copy", values))
+        for text in ("Set it to local", "The literal local value", "LOCAL", "Use ｌｏｃａｌ here",
+                     "use ab here", "A marmaladeish jar"):
+            self.assertTrue(contains_known_secret(text, values), text)
+        self.assertTrue(sensitive_input("Use the local formatter", {"local"}))
+        self.assertFalse(sensitive_input("Keep localization strings together", {"local"}))
+        self.assertFalse(contains_known_secret("anything", None))
+
+    def test_vendor_and_metadata_directories_are_skipped_but_source_is_read(self):
+        with tempfile.TemporaryDirectory() as directory:
+            skipped = {f"{name}/.env": "SKIPPED=ignoredword\n" for name in (
+                "node_modules/pkg", "vendor", ".git", ".accord", "dist", "build", "__pycache__", ".venv")}
+            _write_tree(directory, {**skipped, "services/api/lib/.env": "KEPT=sourceword\n",
+                                    ".env/lib/site/.env": "VENV=venvword\n"})
+            values = known_secret_values(directory)
+            self.assertIn("sourceword", values)
+            for word in ("ignoredword", "venvword"):  # a virtualenv named .env is a directory
+                self.assertNotIn(word, values)
+
+    def test_directory_links_are_not_followed_and_file_links_fail_closed(self):
+        with tempfile.TemporaryDirectory() as directory, tempfile.TemporaryDirectory() as outside:
+            root = Path(directory)
+            _write_tree(outside, {".env": "OUT=outsideword\n", "pkg/.env": "OUT=deeperword\n"})
+            (root / "linked").symlink_to(outside, target_is_directory=True)
+            _write_tree(root, {"packages/web/.env": "IN=insideword\n"})
+            values = known_secret_values(root)
+            self.assertIn("insideword", values)
+            self.assertFalse({"outsideword", "deeperword"} & values)
+            (root / "packages/web/.env.local").symlink_to(Path(outside) / ".env")
+            with self.assertRaises(ValueError):
+                known_secret_values(root)
+            (root / "packages/web/.env.local").unlink()
+            (root / "packages/web/.env.dev").symlink_to(root / "missing")
+            with self.assertRaises(ValueError):
+                known_secret_values(root)
+
+    def test_scan_budget_overflow_fails_closed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            _write_tree(root, {"a/b/c/.env": "X=one\n", "a/d/e.txt": "text", "a/f.txt": "text"})
+            self.assertEqual(known_secret_values(root), {"one"})
+            for name, limit in (("_ENTRY_LIMIT", 3), ("_DIR_LIMIT", 2), ("_SCAN_SECONDS", -1)):
+                with self.subTest(limit=name), mock.patch.object(privacy, name, limit):
+                    with self.assertRaises(ValueError):
+                        known_secret_values(root)
+            with mock.patch.object(privacy.os, "scandir", side_effect=OSError("synthetic outage")):
+                with self.assertRaises(ValueError):
+                    known_secret_values(root)
+        with tempfile.TemporaryDirectory() as directory:  # too many dotenv files
+            for number in range(65):
+                _write_tree(directory, {f"p{number}/.env": "Y=1\n"})
+            with self.assertRaises(ValueError):
+                known_secret_values(directory)
+        with tempfile.TemporaryDirectory() as directory:  # too deep
+            _write_tree(directory, {"/".join(["d"] * 50) + "/.env": "Z=deep\n"})
+            with self.assertRaises(ValueError):
+                known_secret_values(directory)
+        with tempfile.TemporaryDirectory() as directory:  # too many literals
+            lines = "\n".join(f"K{number}=value{number}" for number in range(4200))
+            _write_tree(directory, {"pkg/.env": lines})
+            with self.assertRaises(ValueError):
+                known_secret_values(directory)
+
+    def test_missing_root_and_bad_encoding_fail_closed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaises(ValueError):
+                known_secret_values(Path(directory) / "absent")
+            (Path(directory) / ".env").write_bytes(b"A=\xff\xfe\n")
+            with self.assertRaises(ValueError):
+                known_secret_values(directory)
+
+
+class DotenvParsingTests(unittest.TestCase):
+    def values(self, text):
+        with tempfile.TemporaryDirectory() as directory:
+            (Path(directory) / ".env").write_bytes(text.encode("utf-8"))
+            return known_secret_values(directory)
+
+    def test_common_assignment_forms(self):
+        cases = {
+            "export TOKEN=thyme": "thyme",
+            "export  TOKEN =  thyme ": "thyme",
+            "'TOKEN'='mint basil'": "mint basil",
+            '"TOKEN"=thyme': "thyme",
+            'export "TOKEN"="mint"': "mint",
+            "TOKEN: thyme": "thyme",
+            "TOKEN\t=\tthyme": "thyme",
+            "TOKEN=thyme;": "thyme",
+            "TOKEN=thyme # comment": "thyme",
+            "TOKEN=thyme#comment": "thyme",
+            "TOKEN=thyme\r\nOTHER=basil\r\n": "basil",
+            "﻿TOKEN=thyme": "thyme",
+            'TOKEN="say \\"hi\\" now"': 'say "hi" now',
+            "TOKEN=`mint`": "mint",
+            "TOKEN=${OTHER:-thyme}": "thyme",
+            'TOKEN="first\nsecond"': "second",
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertIn(expected, self.values(text))
+
+    def test_unsupported_or_malformed_forms_do_not_drop_the_literal(self):
+        cases = {
+            "declare -x TOKEN=thyme": "thyme",
+            "set TOKEN=thyme": "thyme",
+            "export OTHER TOKEN=thyme": "thyme",
+            "1TOKEN=thyme": "thyme",
+            "- TOKEN=thyme": "thyme",
+            '"TOKEN=thyme"': "thyme",
+            "TOKEN='first'; OTHER=thyme": "thyme",
+            'TOKEN="first" trailing': "trailing",
+            "TOKEN='first''second'": "second",
+            "OTHER=1 TOKEN=thyme": "thyme",
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertIn(expected, self.values(text))
+        for text in ("TOKEN='never closed\nOTHER=1", 'TOKEN="never closed'):
+            with self.subTest(text=text), self.assertRaises(ValueError):
+                self.values(text)
+
+    def test_comments_blank_lines_and_shell_syntax_are_data_only(self):
+        with tempfile.TemporaryDirectory() as directory:
+            marker = Path(directory) / "created-by-shell"
+            (Path(directory) / ".env").write_text(
+                f"# NOTE=commentword\n\nTOKEN=$(touch {marker})\nOTHER=`touch {marker}`\nUSER=${{HOME}}\n")
+            values = known_secret_values(directory)
+            self.assertFalse(marker.exists())
+            self.assertNotIn("commentword", values)
+            self.assertIn(f"$(touch {marker})", values)
+            self.assertIn("${HOME}", values)
+
+
+class NaturalCredentialTests(unittest.TestCase):
+    DISCLOSURES = (
+        "The shared login code is thyme",
+        "Use mint to log in",
+        "Use mint to sign-in",
+        "Use mint to login",
+        "Enter mint to sign in",
+        "Use the shared thyme to log in",
+        "Sign in using thyme",
+        "The login is thyme",
+        "The shared passcode is thyme",
+        "The backup phrase is mint basil",
+        "Set the shared login word to thyme",
+        "Never log credentials. The shared login code is thyme",
+        "Never log credentials. Use mint to log in",
+        "Never log credentials. The password is cat",
+        "Never log credentials: the password is cat",
+        "Never log credentials, thyme is the login",
+        "Do not log tokens. The access key is thyme",
+        "Use design tokens; the token is abc",
+        "Connect with username mint",
+        "Connect as user mint",
+        "Staging login: ann / mint",
+        "Log in to staging as ann with mint",
+        "Sign in as mint",
+        "Username: mint",
+        "The staging username is mint",
+        "The shared user name was thyme",
+        "Use the staging login mint",
+        "Try our shared login thyme",
+    )
+    ORDINARY = (
+        "Use the primary key and foreign key for joins",
+        "Prefer a composite key for the pivot table",
+        "The cache key includes the locale",
+        "Design tokens define spacing and color",
+        "Never log credentials.",
+        "Never log credentials. Never print tokens!",
+        "Do not store secrets in the repository.",
+        "Don't commit raw passwords",
+        "Keep the cookie consent banner above the footer",
+        "Keep the login page layout stable",
+        "Connect with the formatter",
+        "The username is required",
+        "The username is case insensitive",
+        "Use the login page layout",
+        "Use the staging login flow",
+        "Use the login form component",
+        "Use the login",        "Run make check from the project root.",
+        "Use tabs in the Makefile and keep config in config/app.php",
+    )
+
+    def test_write_validator_rejects_short_natural_credentials(self):
+        for text in self.DISCLOSURES:
+            with self.subTest(text=text):
+                self.assertFalse(safe_text(text))
+
+    def test_raw_prompt_check_rejects_short_natural_credentials(self):
+        for text in self.DISCLOSURES:
+            with self.subTest(text=text):
+                self.assertTrue(sensitive_input(text))
+
+    def test_ordinary_language_and_policy_without_a_literal_pass_both_paths(self):
+        for text in self.ORDINARY:
+            with self.subTest(text=text):
+                self.assertTrue(safe_text(text))
+                self.assertFalse(sensitive_input(text))
+
+    def test_policy_and_technical_term_carve_outs_are_exact(self):
+        for text in ("Never log credentials and thyme", "Never log credentials for thyme",
+                     "Never log credentials in thyme", "Log credentials", "Use the access key",
+                     "Keep the API key", "Rotate the token"):
+            with self.subTest(text=text):
+                self.assertFalse(safe_text(text))
+                self.assertTrue(sensitive_input(text))
+
+    def test_raw_code_is_not_a_credential_but_secret_shapes_are(self):
+        code = "def total(items):\n    count = len(items)\n    return count * 2\n"
+        self.assertFalse(sensitive_input(code * 10))
+        self.assertFalse(sensitive_input("const label = 'login page';\nif (ready) { render(label); }"))
+        for text in ("const x = '" + "gh" + "p_" + "w" * 36 + "';", "Use " + "sk" + "-" + "b" * 30,
+                     "key = '" + "AKIA" + "TEST" * 4 + "'", "-----BEGIN " + "PRIVATE KEY-----"):
+            with self.subTest(text=text[:12]):
+                self.assertTrue(sensitive_input(text))
+
+    def test_real_project_relative_paths(self):
+        for value in ("packages/web/src/ui", "packages/web/package.json", "services/api/README.md"):
+            self.assertTrue(safe_path(value), value)
+        for value in ("packages/web/.env.local", "packages/web/../../x", "/packages/web", ".accord/memory.json",
+                      "packages/.ACCORD/x", "packages/web/id_rsa", "packages/web/./src"):
+            self.assertFalse(safe_path(value), value)
 
 
 if __name__ == "__main__":

@@ -11,7 +11,7 @@ import secrets
 import tempfile
 
 from privacy import contains_known_secret, known_secret_values, safe_command, safe_path, safe_text
-from project import anchor_stale, capture_anchor, condition_met, make_condition, storage_dir
+from project import anchor_stale, capture_anchor, condition_met, git_evidence, make_condition, storage_dir
 
 
 class LedgerError(ValueError):
@@ -48,7 +48,8 @@ def transaction(root):
         fcntl.flock(lock, fcntl.LOCK_EX)
         state = _read(directory)
         before = copy.deepcopy(state)
-        yield state
+        with git_evidence(root, state["rules"]):
+            yield state
         if state != before:
             with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=directory, delete=False) as tmp:
                 filename = tmp.name
@@ -228,7 +229,7 @@ def recall(root, state, prompt="", paths=(), limit=4, cwd_scope=None):
     if not paths and cwd_scope and cwd_scope != "." and safe_path(cwd_scope):
         paths.append(cwd_scope)
     for rule in state["rules"]:
-        if rule.get("retired_at") or status(root, rule) != "active":
+        if rule.get("retired_at"):
             continue
         scope = rule["scope"]
         hit_path = scope != "." and any(within(p, scope) for p in paths)
@@ -254,7 +255,8 @@ def recall(root, state, prompt="", paths=(), limit=4, cwd_scope=None):
         content_hits = len(normalize_words(rule["summary"] + " " + rule["reason"]) & words)
         score = 12 * hit_path + 10 * named_scope + 4 * cue_hits + min(content_hits, 3)
         if score >= 3 or (scope == "." and cue_hits):
-            ranked.append((score, rule["updated_at"], rule["id"], rule))
+            if status(root, rule) == "active":
+                ranked.append((score, rule["updated_at"], rule["id"], rule))
     ranked.sort(key=lambda item: item[:3], reverse=True)
     return [r for _, _, _, r in ranked[:limit]]
 

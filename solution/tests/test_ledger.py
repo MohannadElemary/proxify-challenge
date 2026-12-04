@@ -2,11 +2,14 @@ import concurrent.futures
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import project
 from ledger import LedgerError, display, forget, recall, refresh, remember, status, transaction
 from project import storage_dir
 
@@ -134,6 +137,87 @@ class LedgerTests(unittest.TestCase):
         with self.assertRaises(LedgerError), transaction(self.root):
             pass
         self.assertEqual(target.read_text(), "still here")
+
+
+class GitLedgerTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name).resolve() / "project"
+        self.root.mkdir()
+        self.git("init", "-q", "-b", "main")
+        self.git("commit", "--allow-empty", "-qm", "initial")
+
+    def git(self, *args):
+        return subprocess.run(
+            ["git", "-C", str(self.root), "-c", "user.name=Demo", "-c", "user.email=demo@example.invalid",
+             "-c", "commit.gpgsign=false", *args],
+            stdin=subprocess.DEVNULL, capture_output=True, check=True, text=True).stdout.strip()
+
+    def branches(self, names):
+        stream = "".join(
+            f"commit refs/heads/{name}\ncommitter Demo <demo@example.invalid> {1700000000 + i} +0000\n"
+            f"data 1\nx\nfrom refs/heads/main\n\n" for i, name in enumerate(names))
+        subprocess.run(["git", "-C", str(self.root), "fast-import", "--quiet"], input=stream.encode(),
+                       stdin=None, capture_output=True, check=True)
+
+    def spy_on_git(self):
+        real, calls = project._git, []
+
+        def spy(cwd, *args, **kwargs):
+            calls.append(args)
+            return real(cwd, *args, **kwargs)
+        return patch.object(project, "_git", side_effect=spy), calls
+
+    def test_tracked_statuses_share_one_listing_and_the_next_transaction_sees_the_index(self):
+        marker = "orchid-private-body"
+        (self.root / "src").mkdir()
+        files = ["src/part%d.py" % i for i in range(30)]
+        for name in files + ["src/decoy.py"]:
+            (self.root / name).write_text("value = '%s'\n" % marker)
+        self.git("add", ".")
+        with transaction(self.root) as state:
+            for i, name in enumerate(files):
+                remember(self.root, state, decision("part-%d" % i, summary="Keep part %d simple." % i,
+                                                    scope=name, guard="edit"))
+        self.assertNotIn(marker.encode(), (storage_dir(self.root) / "memory.json").read_bytes())
+        patcher, calls = self.spy_on_git()
+        with patcher, transaction(self.root) as state:
+            self.assertEqual({status(self.root, rule) for rule in state["rules"]}, {"active"})
+        listings = [call for call in calls if call[0] == "ls-files"]
+        self.assertEqual(len(listings), 1)
+        self.assertNotIn("--error-unmatch", listings[0])
+        self.assertNotIn("src/decoy.py", listings[0])
+        self.git("rm", "-q", "--cached", files[4])
+        patcher, calls = self.spy_on_git()
+        with patcher, transaction(self.root) as state:
+            life = {rule["scope"]: status(self.root, rule) for rule in state["rules"]}
+        self.assertEqual([call[0] for call in calls].count("ls-files"), 1)
+        self.assertEqual([name for name, value in life.items() if value == "stale"], [files[4]])
+
+    def test_later_transaction_retires_only_the_merged_branch_rule(self):
+        names = ["done", "abandoned", "live-one", "live-two"]
+        self.branches(names)
+        with transaction(self.root) as state:
+            for name in names:
+                remember(self.root, state, decision(name, summary="Hold %s steady." % name,
+                                                    until_kind="branch_merged", until_value=name))
+            refresh(self.root, state)
+            self.assertFalse(any(rule.get("retired_at") for rule in state["rules"]))
+        self.git("merge", "-q", "--no-ff", "-m", "merge done", "done")
+        self.git("branch", "-D", "done", "abandoned")
+        for _ in range(2):
+            patcher, calls = self.spy_on_git()
+            with patcher, transaction(self.root) as state:
+                refresh(self.root, state)
+                retired = sorted(rule["topic"] for rule in state["rules"] if rule.get("retired_at"))
+                abandoned = next(rule for rule in state["rules"] if rule["topic"] == "abandoned")
+                self.assertEqual(status(self.root, abandoned), "active")
+            self.assertEqual(retired, ["done"])
+            self.assertLessEqual([call[0] for call in calls].count("for-each-ref"), 4)
+        # The abandoned branch is gone, yet its last observed tip is still not on main.
+        self.assertTrue(abandoned["until"]["local_feature"])
+        self.assertEqual(self.git("branch", "--list", "abandoned"), "")
 
 
 if __name__ == "__main__":

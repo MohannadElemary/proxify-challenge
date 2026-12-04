@@ -3,13 +3,16 @@
 import os
 import re
 import subprocess
+from collections import Counter
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import date, datetime, timezone
 from pathlib import Path
 
 from privacy import safe_path, safe_text
 
 
-def _git(cwd, *args):
+def _git(cwd, *args, input_data=None, no_match=None):
     # Hooks can inherit Git variables from a parent Git operation. Resolve the
     # checkout named by cwd, and keep partial clones from fetching objects.
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
@@ -18,12 +21,123 @@ def _git(cwd, *args):
         result = subprocess.run(
             ["git", "--no-optional-locks", "--literal-pathspecs", "-c", "core.hooksPath=/dev/null",
              "-c", "core.fsmonitor=", "-C", str(cwd), *args],
-            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            input=input_data, stdin=subprocess.DEVNULL if input_data is None else None,
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             env=env, timeout=2, check=False,
         )
     except (OSError, subprocess.TimeoutExpired):
         return None
-    return os.fsdecode(result.stdout).rstrip("\n") if result.returncode == 0 else None
+    if result.returncode == 0:
+        return os.fsdecode(result.stdout).rstrip("\n")
+    return no_match if result.returncode == 1 else None
+
+
+# Two for-each-ref calls classify every known branch tip against one target.
+# Below this many rules sharing a target, plain per-commit checks are as cheap.
+_BATCH_MIN_RULES = 3
+
+
+class _GitEvidence:
+    """Batch the tracked paths and branch refs that one ledger transaction needs.
+
+    Built when a transaction takes the ledger lock and discarded when it ends.
+    Nothing is kept between requests, so every event observes the current
+    index, refs and objects. Anything not announced up front (for example the
+    branch of a rule being created now) is simply asked of Git directly.
+    """
+
+    def __init__(self, root, rules):
+        self.root = Path(root)
+        self.paths = set()
+        branches = set()
+        self.targets = Counter()  # target branch name -> rules naming it
+        self.demand = Counter()  # base commit -> rules likely to ask about it
+        self.tracked = None
+        self.tips = None
+        self.tip_oids = frozenset()
+        self.ancestry = {}  # (commit, target) -> True/False, only from positive Git evidence
+        self.classified = set()  # (target, merged) pairs already listed by for-each-ref
+        for rule in rules:
+            if rule.get("retired_at"):
+                continue
+            anchor = rule.get("anchor", {})
+            if anchor.get("tracked") and isinstance(anchor.get("path"), str):
+                self.paths.add(anchor["path"])
+            condition = rule.get("until", {})
+            if condition.get("kind") == "branch_merged":
+                for branch in (condition.get("value"), condition.get("target")):
+                    if isinstance(branch, str):
+                        branches.add(branch)
+                if isinstance(condition.get("target"), str):
+                    self.targets[condition["target"]] += 1
+                if _valid_oid(condition.get("base_tip")):
+                    self.demand[condition["base_tip"]] += 1
+        self.refs = {prefix + branch for branch in branches if _branch_name(branch)
+                     for prefix in ("refs/heads/", "refs/remotes/origin/")}
+
+    def covers(self, root):
+        return self.root == Path(root)
+
+    def is_tracked(self, path):
+        if self.tracked is None:
+            paths = sorted(path for path in self.paths if safe_path(path))
+            listing = _git(self.root, "ls-files", "-z", "--", *paths) if paths else ""
+            # A failed listing is cached too: it reads as "not tracked", exactly
+            # like a failed single-path check, without repeating a slow failure.
+            self.tracked = set((listing or "").split("\0"))
+        return path in self.tracked
+
+    def tip(self, ref):
+        if self.tips is None:
+            names = sorted(self.refs)
+            queries = "".join(name + "^{commit}\n" for name in names).encode()
+            result = _git(self.root, "cat-file", "--batch-check=%(objectname)", input_data=queries)
+            # Missing refs print "<name> missing", which is not an object ID.
+            self.tips = {name: oid for name, oid in zip(names, (result or "").splitlines()) if _valid_oid(oid)}
+            self.tip_oids = frozenset(self.tips.values())
+            for branch, count in self.targets.items():
+                target = self.tips.get("refs/heads/" + branch) or self.tips.get("refs/remotes/origin/" + branch)
+                if target:
+                    self.demand[target] += count
+        return self.tips.get(ref)
+
+    def is_ancestor(self, commit, target):
+        """True/False only when Git proved it; None when the objects cannot answer."""
+        pair = (commit, target)
+        if (pair not in self.ancestry and self.demand[target] >= _BATCH_MIN_RULES
+                and commit in self.tip_oids and _valid_oid(target)):
+            self._classify(pair)
+        if pair not in self.ancestry:
+            self.ancestry[pair] = _check_ancestor(self.root, commit, target)
+        return self.ancestry[pair]
+
+    def _classify(self, pair):
+        commit, target = pair
+        # Each listing names object IDs Git itself reported for that side, so a
+        # ref that moves between commands cannot turn silence into an answer.
+        for merged, option in ((False, "--no-merged="), (True, "--merged=")):
+            if (target, merged) not in self.classified:
+                result = _git(self.root, "for-each-ref", option + target, "--format=%(objectname)",
+                              *sorted(self.tips))
+                for oid in (result or "").splitlines():
+                    if _valid_oid(oid):
+                        self.ancestry[(oid, target)] = merged
+                self.classified.add((target, merged))
+            if pair in self.ancestry:
+                return
+
+
+_CURRENT_EVIDENCE = ContextVar("accord_git_evidence", default=None)
+
+
+@contextmanager
+def git_evidence(root, rules):
+    """Dispose of every Git observation before the next event or MCP request."""
+    token = _CURRENT_EVIDENCE.set(_GitEvidence(root, rules))
+    try:
+        yield
+    finally:
+        _CURRENT_EVIDENCE.reset(token)
 
 
 def project_root(cwd):
@@ -81,6 +195,9 @@ def _path_type(path):
 
 
 def _tracked(root, value):
+    evidence = _CURRENT_EVIDENCE.get()
+    if evidence and evidence.covers(root) and value in evidence.paths:
+        return evidence.is_tracked(value)
     return _git(root, "ls-files", "--error-unmatch", "--", value) is not None
 
 
@@ -132,7 +249,11 @@ def _valid_oid(value):
 def _ref_tip(root, branch, prefix):
     if not _branch_name(branch):
         return None
-    tip = _git(root, "rev-parse", "--verify", "--quiet", prefix + branch + "^{commit}")
+    ref = prefix + branch
+    evidence = _CURRENT_EVIDENCE.get()
+    if evidence and evidence.covers(root) and ref in evidence.refs:
+        return evidence.tip(ref)
+    tip = _git(root, "rev-parse", "--verify", "--quiet", ref + "^{commit}")
     return tip if _valid_oid(tip) else None
 
 
@@ -152,7 +273,7 @@ def _observe_feature(root, condition, target_tip=None):
     # Keep the locally observed tip as the evidence in that case.
     previous = condition.get("tip")
     if (target_tip and current and _valid_oid(previous) and current != previous
-            and _ancestor(root, current, target_tip) and not _ancestor(root, previous, current)):
+            and _ancestor(root, current, target_tip) and _ancestor(root, previous, current) is not True):
         # A renamed/reset feature's old name can be reused at an unrelated
         # commit already on base. It is no evidence the original work landed.
         return previous
@@ -207,8 +328,20 @@ def make_condition(root, kind, value):
     return condition
 
 
+def _check_ancestor(root, commit, target):
+    # Git distinguishes "not an ancestor" (1) from unavailable objects or a failed
+    # check (anything else). Only the former may count as negative evidence.
+    if not (_valid_oid(commit) and _valid_oid(target)):
+        return None
+    result = _git(root, "merge-base", "--is-ancestor", commit, target, no_match=False)
+    return None if result is None else result is not False
+
+
 def _ancestor(root, commit, target):
-    return _git(root, "merge-base", "--is-ancestor", commit, target) is not None
+    evidence = _CURRENT_EVIDENCE.get()
+    if evidence and evidence.covers(root):
+        return evidence.is_ancestor(commit, target)
+    return _check_ancestor(root, commit, target)
 
 
 def condition_met(root, condition):
@@ -241,9 +374,9 @@ def condition_met(root, condition):
             # A newly cut feature already points into base history. It needs
             # at least one new commit integrated after the decision was made.
             initial_base = condition.setdefault("base_tip", target_tip)
-            if not _valid_oid(initial_base) or _ancestor(root, tip, initial_base):
+            if not _valid_oid(initial_base) or initial_base == target_tip:
                 return False
-            return _ancestor(root, tip, target_tip)
+            return bool(_ancestor(root, tip, target_tip) and _ancestor(root, tip, initial_base) is False)
     except (OSError, ValueError):
         return False
     return False

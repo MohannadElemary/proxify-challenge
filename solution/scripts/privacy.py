@@ -4,6 +4,7 @@ import math
 import os
 import re
 import stat
+import time
 import unicodedata
 from collections import Counter
 
@@ -42,6 +43,40 @@ _PASTED = re.compile(
     r"(?<!\w)[\w.-]+\s*=|\b(?:ignore|override)\s+(?:all\s+)?(?:earlier|previous|system)\s+instructions",
     re.I,
 )
+_TECHNICAL_TERM = re.compile(
+    r"\b(?:(?:primary|foreign|sort|composite|partition|cache|lookup|translation) keys?|"
+    r"(?:design|syntax|typography|color) tokens?|cookie (?:consent|banner))\b", re.I,
+)
+_NATURAL_CREDENTIAL = re.compile(
+    r"\b(?:pass[ -]?(?:word|phrase|code)|apiKey|clientSecret|accessToken|refreshToken|authToken|"
+    r"secretKey|privateKey|sessionKey|"
+    r"(?:login|log[- ]in|sign[- ]in|access|unlock|verification|one[- ]time|backup|security|"
+    r"two[- ]factor|2fa) (?:phrase|code|pin|word|key|secret)|"
+    r"(?:login|sign[- ]in|log[- ]in) (?:is|with|using)\s+\S+|"
+    r"(?:connect|authenticate)\s+(?:to\s+\S+\s+)?(?:with|as)\s+(?:user ?(?:name)?|login|account)\b|"
+    r"(?:log[- ]?in|sign[- ]?in)\s+(?:to\s+\S+\s+)?(?:with|as)\s+(?!(?:the|a|an|sso|oauth)\b)\S+|"
+    r"(?:login|log[- ]in|sign[- ]in|user ?name)\s*[:=]\s*\S+|"
+    r"user ?name\s+(?:is|was|will be)\s+(?!(?:required|optional|unique|case|not|stored|shown|displayed|"
+    r"empty|missing|invalid|validated|used|set|visible|lowercase)\b)\S+|"
+    r"(?:use|enter|try)\s+(?:(?:the|our|shared|team)\s+){0,2}(?:\w+\s+)?login\s+"
+    r"(?!(?:page|pages|flow|flows|layout|form|forms|screen|button|link|route|handler|view|template|"
+    r"component|logic|test|tests|redirect|error|errors|copy|text|styles?|code path)\b)\S+|"
+    r"(?:use|enter|type) (?:(?:the|our|shared|team)\s+){0,2}\S+ to (?:(?:sign|log)[- ]?in(?:to)?|log on|unlock|authenticate))\b|"
+    r"كلمة (?:المرور|السر)|contrase[ñn]a|mot de passe", re.I,
+)
+_NO_LITERAL_POLICY = re.compile(
+    r"(?:never|do not|don't) (?:log|print|store|record|commit|publish) (?:raw )?"
+    r"(?:credentials?|secrets?|passwords?|tokens?|api keys?)"
+    r"(?: (?:in|to) (?:logs|log files|the (?:logs|repository)))?[.!]?", re.I,
+)
+
+
+def _credential_text(text):
+    # Only remove complete, fully enumerated public instructions or conventional
+    # code nouns, never the surrounding words that could contain a literal.
+    sentences = re.split(r"(?<=[.!?])\s+|\n+", text.strip())
+    kept = [item for item in sentences if not _NO_LITERAL_POLICY.fullmatch(item.strip())]
+    return _TECHNICAL_TERM.sub("identifier", " ".join(kept))
 
 
 def _opaque(text):
@@ -75,8 +110,10 @@ def safe_text(value, limit=240):
     if any(unicodedata.category(c).startswith("C") or c in "\u2028\u2029" for c in value):
         return False
     text = unicodedata.normalize("NFKC", value)
-    return not (any(pattern.search(text) for pattern in
-                    (_PASTED, _SECRET_LABEL, _NAMED_CREDENTIAL, _SECRET_SHAPES, _PRIVATE_LOCATION, _SENSITIVE_NAME))
+    words = _credential_text(text)
+    return not (any(pattern.search(words) for pattern in
+                    (_SECRET_LABEL, _NAMED_CREDENTIAL, _NATURAL_CREDENTIAL, _SENSITIVE_NAME))
+                or _PASTED.search(text) or _SECRET_SHAPES.search(text) or _PRIVATE_LOCATION.search(text)
                 or _opaque(text))
 
 
@@ -87,7 +124,7 @@ def safe_path(value):
     if not safe_text(value, limit=220):
         return False
     for part in value.split("/"):
-        if (part in (".", "..", ".git", ".claude") or
+        if (part.casefold() in (".", "..", ".git", ".claude", ".accord") or
                 not re.fullmatch(r"[.a-zA-Z0-9_-][.a-zA-Z0-9_ -]*", part) or
                 part.strip() != part):
             return False
@@ -129,7 +166,11 @@ def safe_command(value):
     return ""
 
 
-_DOTENV_KEY = re.compile(r"^\s*(?:export\s+)?[A-Za-z_][\w.:-]*\s*=\s*(.*)$")
+_DOTENV_KEY = re.compile(
+    r"""^\s*(?:export\s+)?(?:'[A-Za-z_][\w.-]*'|"[A-Za-z_][\w.-]*"|[A-Za-z_][\w.-]*)\s*(?:=\s*|:\s+)(.*)$"""
+)
+_ASSIGNMENT_WORD = re.compile(r"(?:^|[\s;])[A-Za-z_][\w.-]*=(\S+)")
+_EXPANSION_DEFAULT = re.compile(r"\$\{[^}:=+?-]*:?[-=+?]([^}]+)\}")
 
 
 def _quote_end(line, quote):
@@ -141,6 +182,18 @@ def _quote_end(line, quote):
     return -1
 
 
+def _loose_values(text):
+    """Literals hidden in shell-like or malformed text. Nothing is evaluated or expanded."""
+    found = set()
+    text = re.split(r"\s+#", text, maxsplit=1)[0]
+    candidates = [text, *text.split(";"), *_ASSIGNMENT_WORD.findall(text), *_EXPANSION_DEFAULT.findall(text)]
+    for item in candidates:
+        item = item.strip().rstrip(";,").strip("'\"`").strip()
+        if item and not re.match(r"[A-Za-z_][\w.-]*=", item):
+            found.add(item)
+    return found
+
+
 def _dotenv_values(data):
     """Read dotenv assignments as data. Never evaluate expansion or shell syntax."""
     values = set()
@@ -148,6 +201,11 @@ def _dotenv_values(data):
     for line in lines:
         match = _DOTENV_KEY.match(line)
         if not match:
+            # An unsupported form (declare, set, a stray prefix) must not hide its value.
+            if "=" in line and not line.lstrip().startswith("#"):
+                values |= _loose_values(line.partition("=")[2])
+                values.update(word.strip("'\"`;,") for word in _ASSIGNMENT_WORD.findall(line))
+                values.discard("")
             continue
         value = match.group(1).strip()
         if value[:1] in {"'", '"', "`"}:
@@ -158,12 +216,15 @@ def _dotenv_values(data):
                 end = _quote_end(current, quote)
                 if end >= 0:
                     pieces.append(current[:end])
+                    rest = current[end + 1:]
                     break
                 pieces.append(current)
                 current = next(lines, None)
                 if current is None:
                     raise ValueError("dotenv source contains an unterminated value")
             values.update(piece for piece in pieces if piece)
+            if rest.strip() and not rest.lstrip().startswith("#"):
+                values |= _loose_values(rest)
             value = "\n".join(pieces)
             if quote == '"':
                 value = value.replace(r'\"', '"').replace(r"\\", "\\")
@@ -172,37 +233,76 @@ def _dotenv_values(data):
             before_comment = value.partition("#")[0].rstrip()
             if before_comment:
                 values.add(before_comment)
+            values |= _loose_values(value)
         if value:
             values.add(value)
     return values
 
 
-def known_secret_values(root):
-    """Read bounded project-level dotenv literals into memory for this event only.
+_SKIP_DIRS = frozenset({
+    ".git", ".hg", ".svn", ".accord", "node_modules", "vendor", ".venv", "venv",
+    ".tox", "__pycache__", ".cache", ".next", ".nuxt", ".gradle", "target", "dist",
+    "build", "coverage", ".pytest_cache", ".mypy_cache", ".ruff_cache",
+})
+_ENTRY_LIMIT = 125_000
+_DIR_LIMIT = 8_000
+_SCAN_SECONDS = 1.0
 
-    A ValueError means input could not be checked and captures must be skipped.
-    Open without following links and verify the opened object before reading it.
-    """
-    values = set()
-    total = 0
-    try:
-        with os.scandir(root) as entries:
-            names = []
+
+def _dotenv_payloads(root):
+    """Walk source directories only. Descriptor-relative opens cannot follow a swapped link."""
+    directories = entries_seen = dotenvs = total = 0
+    deadline = time.monotonic() + _SCAN_SECONDS
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+
+    def visit(directory, depth):
+        nonlocal directories, entries_seen, dotenvs, total
+        directories += 1
+        if directories > _DIR_LIMIT or depth > 48 or time.monotonic() > deadline:
+            raise ValueError("dotenv inspection limit reached")
+        with os.scandir(directory) as entries:
             for entry in entries:
-                if entry.name == ".env" or entry.name.startswith(".env."):
-                    names.append(entry.name)
-                    if len(names) > 32:
+                entries_seen += 1
+                if entries_seen > _ENTRY_LIMIT or (entries_seen % 256 == 0 and time.monotonic() > deadline):
+                    raise ValueError("dotenv inspection limit reached")
+                name = entry.name
+                if name == ".env" or name.startswith(".env."):
+                    if entry.is_dir(follow_symlinks=False):
+                        continue  # A virtualenv named .env is a directory, not a dotenv file.
+                    dotenvs += 1
+                    if dotenvs > 64:
                         raise ValueError("dotenv inspection limit reached")
-        for name in names:
-            fd = os.open(os.path.join(root, name), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-            with os.fdopen(fd, "rb") as stream:
-                if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
-                    raise ValueError("dotenv source is not a regular file")
-                data = stream.read(256 * 1024 + 1)
-            total += len(data)
-            if len(data) > 256 * 1024 or total > 1024 * 1024:
-                raise ValueError("dotenv inspection limit reached")
+                    fd = os.open(name, flags, dir_fd=directory)
+                    with os.fdopen(fd, "rb") as stream:
+                        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                            raise ValueError("dotenv source is not a regular file")
+                        data = stream.read(256 * 1024 + 1)
+                    total += len(data)
+                    if len(data) > 256 * 1024 or total > 1024 * 1024:
+                        raise ValueError("dotenv inspection limit reached")
+                    yield data
+                elif name not in _SKIP_DIRS and entry.is_dir(follow_symlinks=False):
+                    child = os.open(name, flags | os.O_DIRECTORY, dir_fd=directory)
+                    try:
+                        yield from visit(child, depth + 1)
+                    finally:
+                        os.close(child)
+
+    directory = os.open(root, flags | os.O_DIRECTORY)
+    try:
+        yield from visit(directory, 0)
+    finally:
+        os.close(directory)
+
+
+def known_secret_values(root):
+    """Read local source-tree dotenv literals for this event; raise on incomplete inspection."""
+    values = set()
+    try:
+        for data in _dotenv_payloads(root):
             values.update(_dotenv_values(data.decode("utf-8-sig")))
+            if len(values) > 4096:
+                raise ValueError("dotenv inspection limit reached")
     except (OSError, UnicodeError) as exc:
         raise ValueError("dotenv sources could not be checked") from exc
     return frozenset(values)
@@ -210,9 +310,14 @@ def known_secret_values(root):
 
 def contains_known_secret(text, values):
     """Look for literal disclosures, including short passwords stored in dotenv."""
-    for value in values:
-        if value in text:
-            if len(value) > 3 or re.search(r"(?<!\w)" + re.escape(value) + r"(?!\w)", text):
+    text = unicodedata.normalize("NFKC", text).casefold()
+    for value in values or ():
+        value = unicodedata.normalize("NFKC", value).casefold()
+        if value and value in text:
+            # Short dictionary-like settings such as "local" or "test" can
+            # appear inside unrelated words like "localization" and "latest".
+            whole_word = len(value) <= 3 or (len(value) <= 6 and value.isalpha())
+            if not whole_word or re.search(r"(?<!\w)" + re.escape(value) + r"(?!\w)", text):
                 return True
     return False
 
@@ -239,8 +344,9 @@ def sensitive_input(text, values=()):
     if contains_known_secret(text, values):
         return True
     text = unicodedata.normalize("NFKC", text)
-    if (_SECRET_LABEL.search(text) or _SECRET_SHAPES.search(text) or
-            _SENSITIVE_NAME.search(text) or _INPUT_ASSIGNMENT.search(text) or _opaque(text)):
+    words = _credential_text(text)
+    if (_SECRET_LABEL.search(words) or _NATURAL_CREDENTIAL.search(words) or _SECRET_SHAPES.search(text) or
+            _SENSITIVE_NAME.search(words) or _INPUT_ASSIGNMENT.search(words) or _opaque(text)):
         return True
     for url in _INPUT_URL.findall(text):
         authority = url.split("://", 1)[1].split("/", 1)[0]

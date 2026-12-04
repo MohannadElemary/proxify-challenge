@@ -84,6 +84,103 @@ class ProjectActions(unittest.TestCase):
         self.assertEqual("warn", self.pre("Bash", {"command": "cd ui && npm test"})[0])
         self.assertEqual("warn", self.pre("Bash", {"command": "npm test"}, cwd=self.root / "ui")[0])
 
+    def test_narrow_runner_invocations_respect_broad_guard_without_saving_operands(self):
+        for base, actual in [
+            ("php artisan test", "php artisan test --filter=InvoiceFeature"),
+            ("pytest", "pytest -q tests/test_invoice.py::test_totals"),
+            ("npm test", "npm test -- --runInBand tests/invoice.test.js"),
+        ]:
+            with self.subTest(actual=actual):
+                self.guard(topic="test-runner", guard="command", command=base, scope=".")
+                self.assertEqual("warn", self.pre("Bash", {"command": actual})[0])
+                self.run_command(actual, False)
+                self.assertEqual({}, self.state["failures"])
+                self.assertNotIn("invoice", json.dumps(self.state).lower())
+        self.assertEqual(("", ""), self.pre("Bash", {"command": "npm test && npm run lint"}))
+        self.assertEqual(("", ""), self.pre("Bash", {"command": "npm test -- --help"}))
+        # Missing selector values and operands outside this folder stay unmapped.
+        for command in ["npm test -- -t -q", "pytest -k -x", "python3 -m unittest -t ../elsewhere",
+                        "npm test -- tests/../../other.test.js", "pytest --filter=../x"]:
+            with self.subTest(command=command):
+                self.assertEqual(("", ""), self.pre("Bash", {"command": command}))
+
+    def test_reporting_flags_can_learn_but_unknown_project_script_flags_cannot(self):
+        self.run_command("pytest -q", False)
+        message = self.run_command("python3 -m unittest -v", True)
+        self.assertIn("pytest failed", message)
+        self.assertEqual("pytest", self.state["rules"][0]["command"])
+        self.run_command("npm run pytest -q", False)
+        self.assertFalse(self.state["failures"])
+
+    def test_package_manager_directory_flags_respect_scoped_rules(self):
+        (self.root / "ui/CLAUDE.md").write_text("Never use npm.\n")
+        self.assertEqual("warn", self.pre("Bash", {"command":"npm --prefix ui test -- --runInBand"})[0])
+        self.assertEqual(("", ""), self.pre("Bash", {"command":"npm --prefix docs test"}))
+        self.assertEqual(("", ""), self.pre("Bash", {"command":"npm --prefix missing test"}))
+        self.run_command("npm --prefix ui test", False)
+        self.assertIn("learned", self.run_command("pnpm -C ui test", True))
+        self.assertEqual("ui", self.state["rules"][0]["scope"])
+
+    def test_successful_cd_learns_from_hook_cwd_that_already_moved(self):
+        package = self.root / "packages/map"
+        (package / "scripts").mkdir(parents=True)
+        (self.root / "packages/api").mkdir()
+        # Recorded Claude Code shape: the failure reports the original folder,
+        # the success reports the folder the cd already entered.
+        self.run_command("npm --prefix packages/map test", False)
+        message = self.run_command("cd packages/map && ./scripts/test", True, cwd=package)
+        self.assertIn("learned", message)
+        rule, = self.state["rules"]
+        self.assertEqual(("packages/map", "npm test"), (rule["scope"], rule["command"]))
+        self.assertEqual("warn", self.pre("Bash", {"command": "cd packages/map && npm test"})[0])
+        self.assertEqual(("", ""), self.pre("Bash", {"command": "cd packages/api && npm test"}))
+        self.assertNotIn("packages/map &&", json.dumps(self.state))
+
+    def test_moved_cwd_never_learns_across_sibling_or_ambiguous_folders(self):
+        for folder in ("packages/map/sub", "packages/api", "packages/map/packages/map"):
+            (self.root / folder).mkdir(parents=True, exist_ok=True)
+        cases = [
+            # A sibling package that succeeded is not a repair for this one.
+            ("packages/map", "packages/api", "cd packages/api && make test"),
+            # Both readings exist: the start folder is unknown, so no location.
+            ("packages/map", "packages/map", "cd packages/map && make test"),
+            # Ran in packages/map (from sub). The start-folder reading would
+            # wrongly claim packages, so parent steps give no location.
+            ("packages", "packages/map", "cd .. && make test"),
+            # The reported names must be the cd operand itself.
+            ("packages/map", "packages/api", "cd map && make test"),
+        ]
+        for failed_in, reported, command in cases:
+            with self.subTest(command=command):
+                self.state["failures"].clear()
+                self.state["rules"].clear()
+                self.run_command(f"npm --prefix {failed_in} test", False)
+                self.run_command(command, True, cwd=self.root / reported)
+                self.assertEqual([], self.state["rules"])
+
+    def test_pre_cwd_callers_and_failures_keep_the_starting_folder(self):
+        (self.root / "packages/map").mkdir(parents=True)
+        self.run_command("cd packages/map && npm test", False)
+        self.assertIn("learned", self.run_command("cd packages/map && make test", True))
+        self.assertEqual("packages/map", self.state["rules"][0]["scope"])
+        # A failed cd reported from inside the folder must not become evidence
+        # about that folder: the body never ran there.
+        self.state["rules"].clear()
+        self.run_command("cd packages/map && npm run lint", False, cwd=self.root / "packages/map")
+        self.assertEqual({}, self.state["failures"])
+
+    def test_project_dot_claude_instructions_apply_without_following_symlinks(self):
+        directory = self.root / ".claude"
+        directory.mkdir()
+        (directory / "CLAUDE.md").write_text("Never edit `ui/banner.txt`.\n")
+        decision, context = self.pre("Write", {"file_path": "ui/banner.txt"})
+        self.assertEqual("warn", decision)
+        self.assertIn(".claude/CLAUDE.md", context)
+        self.assertEqual(("", ""), self.pre("Write", {"file_path": "docs/banner.txt"}))
+        directory.rename(self.root / "rules")
+        directory.symlink_to(self.root / "rules", target_is_directory=True)
+        self.assertEqual(("", ""), self.pre("Write", {"file_path": "ui/banner.txt"}))
+
     def test_written_plain_commands_and_natural_folder_names(self):
         doc = self.root / "ui/CLAUDE.md"
         doc.write_text("Do not run npm test; use make test instead.\n")

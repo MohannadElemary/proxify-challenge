@@ -38,6 +38,24 @@ _CONDITIONAL = re.compile(r"\b(unless|except|until|without|before|after|during|w
 _EXCEPTION = re.compile(r"\b(unless|except|only if|apart from)\b", re.I)
 _MANAGERS = {"npm", "pnpm", "bun", "yarn"}
 _FAIL_TTL = 15 * 60
+_DIR_OPTIONS = {"npm": {"--prefix"}, "pnpm": {"-C", "--dir"}, "yarn": {"--cwd"},
+                "composer": {"-d", "--working-dir"}}
+_RUNNER_REPORTING = {
+    "pytest": {"-q", "-v", "-vv", "--quiet", "--verbose", "--disable-warnings"},
+    "unittest": {"-q", "-v", "--quiet", "--verbose"},
+    "phpunit": {"--colors=never", "--no-progress"},
+    "php artisan test": {"--no-ansi", "--ansi"},
+}
+_REPORTING_RUNNERS = {
+    "python -m pytest": "pytest", "python3 -m pytest": "pytest", "pytest": "pytest",
+    "python -m unittest": "unittest", "python3 -m unittest": "unittest",
+    "phpunit": "phpunit", "vendor/bin/phpunit": "phpunit", "./vendor/bin/phpunit": "phpunit",
+    "php artisan test": "php artisan test",
+}
+_SELECTOR = re.compile(r"(?:--(?:filter|testsuite|group|grep|testNamePattern)(?:=[\w.:/-]+)?"
+                       r"|-k|-m|-t|--runInBand|--no-coverage|-q|-v)")
+_UNKNOWN = object()
+_TEST_TARGET = re.compile(r"(?:[\w.-]+/)+[\w./:-]*|[\w.-]+\.(?:py|php|js|mjs|cjs|tsx?|jsx)(?:::[\w:]+)?")
 
 
 def _digest(value):
@@ -54,21 +72,119 @@ def _relative(root, cwd, target="."):
         return None
 
 
-def _shell_action(root, cwd, command):
-    """Only parse an optional literal cd, an approved command, or simple writes."""
+def _runner_command(command, for_guard):
+    """Preserve the admitted vocabulary; operands never become learned data."""
+    exact = safe_command(command)
+    if exact:
+        return exact
+    # This is intentionally narrower than shell tokenization. Dynamic forms,
+    # pipelines, globs and quoted expressions cannot establish a command fact.
+    if not re.fullmatch(r"[A-Za-z0-9_./: =-]+", command):
+        return ""
+    words = command.split()
+    for count in range(min(len(words) - 1, 4), 0, -1):
+        base = safe_command(" ".join(words[:count]))
+        if not base:
+            continue
+        tail = words[count:]
+        reporting = _RUNNER_REPORTING.get(_REPORTING_RUNNERS.get(base), set())
+        if all(arg in reporting for arg in tail):
+            return base
+        if not for_guard:
+            return ""
+        # A guard on the entire test command still applies to one target.
+        # A test selection is never evidence about the full suite for learning.
+        # A flag whose value is missing, or an operand that steps out of this
+        # folder, makes the invocation ambiguous rather than the base command.
+        expects_value = False
+        for arg in tail:
+            if ".." in re.split(r"[/=:]", arg):
+                return ""
+            if expects_value:
+                if not re.fullmatch(r"[\w./:-]+", arg) or arg.startswith("-"):
+                    return ""
+                expects_value = False
+            elif arg in reporting or arg == "--" or _TEST_TARGET.fullmatch(arg):
+                continue
+            elif _SELECTOR.fullmatch(arg):
+                expects_value = arg in {"--filter", "--testsuite", "--group", "--grep",
+                                        "--testNamePattern", "-k", "-m", "-t"}
+            else:
+                return ""
+        return "" if expects_value else base
+    return ""
+
+
+def _already_entered(root, cwd, target):
+    """The reported cwd, only if it is provably where `cd target` led.
+
+    Claude Code reports the post-command directory after a successful Bash
+    call. Accept that reading only when the trailing names of the reported path
+    are literally the cd operand and replaying the cd from the implied origin,
+    inside this project, resolves to the same place. Returns _UNKNOWN when the
+    operand cannot be inverted (parent steps, home expansion), so the caller
+    cannot fall back to the other reading by default.
+    """
+    reported = Path(cwd)
+    if Path(target).is_absolute():
+        same = Path(target).resolve() == reported.resolve()
+        return _relative(root, cwd) if same else None
+    parts = [part for part in Path(target).parts if part != "."]
+    if not parts:
+        return _relative(root, cwd)
+    if any(part == ".." or part.startswith("~") for part in parts):
+        return _UNKNOWN
+    if len(parts) >= len(reported.parts) or list(reported.parts[-len(parts):]) != parts:
+        return None
+    origin = Path(*reported.parts[:-len(parts)])
+    if _relative(root, origin) is None:
+        return None
+    try:
+        if (origin / Path(*parts)).resolve() != reported.resolve():
+            return None
+    except (OSError, RuntimeError):
+        return None
+    return _relative(root, cwd)
+
+
+def _shell_action(root, cwd, command, for_guard=False, reported_after=False):
+    """Only parse an optional literal cd, an approved command, or simple writes.
+
+    `reported_after` marks a cwd that may already reflect a successful cd.
+    Callers that report the directory the command started in still match the
+    plain reading. When both readings name different existing folders, the
+    action has no location rather than a guessed one.
+    """
     if not isinstance(command, str) or len(command) > 2048 or "\n" in command:
         return None, "", []
     location = _relative(root, cwd)
     command = command.strip()
     cd = _CD.fullmatch(command)
     if cd:
-        location = _relative(root, cwd, shlex.split(cd["dir"])[0])
-        if location is None or not (Path(root) / location).is_dir():
+        target = shlex.split(cd["dir"])[0]
+        readings = {_relative(root, cwd, target)}
+        if reported_after:
+            moved = _already_entered(root, cwd, target)
+            if moved is _UNKNOWN:
+                return None, "", []
+            readings.add(moved)
+        readings = {found for found in readings
+                    if found is not None and (Path(root) / found).is_dir()}
+        if len(readings) != 1:
             return None, "", []
+        location = readings.pop()
         command = cd["body"].strip()
     if location is None:
         return None, "", []
-    signature = safe_command(command)
+    # Package managers that explicitly change the working directory belong to
+    # that package. Never interpret arbitrary selectors or read package data.
+    prefix = re.fullmatch(rf"(\w+)\s+(\S+)\s+({_PATH_WORD})\s+(.+)", command)
+    if prefix and prefix[2] in _DIR_OPTIONS.get(prefix[1], ()):
+        location = _relative(root, location, shlex.split(prefix[3])[0])
+        if location is None or not (Path(root) / location).is_dir():
+            return None, "", []
+        command = prefix[1] + " " + prefix[4]
+    signature = _runner_command(command, for_guard)
     if signature:
         return location, signature, []
     operands = []
@@ -125,8 +241,10 @@ def _written_rules(root, paths, command, location, state):
     counters = state.get("written_guards", {})
     matches = []
     secrets = None
-    for directory in sorted(directories):
-        doc = Path(directory) / "CLAUDE.md"
+    docs = [(directory, Path(directory) / "CLAUDE.md") for directory in sorted(directories)]
+    if "." in directories and not (Path(root) / ".claude").is_symlink():
+        docs.append((".", Path(".claude/CLAUDE.md")))
+    for directory, doc in docs:
         source = doc.as_posix()
         document = _read_doc(Path(root) / doc)
         doc_key = _digest(source)
@@ -151,7 +269,7 @@ def _written_rules(root, paths, command, location, state):
             if _CONDITIONAL.search(qualifier) or _EXCEPTION.search(match["body"]):
                 continue
             restriction = _ALTERNATIVE.split(qualifier, maxsplit=1)[0].strip().rstrip(".,;!").rstrip()
-            if not safe_text(line.strip(), 320) or not safe_path(source):
+            if not safe_text(line.strip(), 320) or not safe_path(directory):
                 continue
             if secrets is None:
                 try:
@@ -230,7 +348,7 @@ def preflight(root, state, tool_name, tool_input, cwd, event_id=""):
     if not isinstance(tool_input, dict):
         return "", ""
     if tool_name == "Bash":
-        location, command, paths = _shell_action(root, cwd, tool_input.get("command"))
+        location, command, paths = _shell_action(root, cwd, tool_input.get("command"), for_guard=True)
     elif tool_name in _EDIT_TOOLS:
         field = "notebook_path" if tool_name == "NotebookEdit" else "file_path"
         location = _relative(root, cwd)
@@ -280,7 +398,10 @@ def observe_command(root, state, tool_name, tool_input, cwd, session_id, success
     """Pair a failed command with the next successful command of the same purpose."""
     if tool_name != "Bash" or not isinstance(tool_input, dict) or not isinstance(session_id, str) or not session_id:
         return ""
-    location, command, _ = _shell_action(root, cwd, tool_input.get("command"))
+    # PostToolUse reports the directory after a successful cd; a failed call
+    # reports where it started. A failure never uses the moved reading: when
+    # the cd itself failed, the body never ran anywhere.
+    location, command, _ = _shell_action(root, cwd, tool_input.get("command"), reported_after=bool(success))
     now = int(time.time())
     pending = {key: value for key, value in state.get("failures", {}).items()
                if 0 <= now - value.get("at", 0) < _FAIL_TTL}

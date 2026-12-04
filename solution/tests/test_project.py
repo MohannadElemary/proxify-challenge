@@ -9,8 +9,9 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import project
 from project import (
-    anchor_stale, capture_anchor, condition_met, make_condition, project_root, storage_dir,
+    anchor_stale, capture_anchor, condition_met, git_evidence, make_condition, project_root, storage_dir,
 )
 
 
@@ -31,6 +32,26 @@ class ProjectTests(unittest.TestCase):
     def init_repo(self):
         self.git("init", "-q", "-b", "main")
         self.git("commit", "--allow-empty", "-qm", "initial")
+
+    def branches(self, names):
+        """Cut each name as its own commit above main, using a single Git process."""
+        stream = "".join(
+            f"commit refs/heads/{name}\ncommitter Demo <demo@example.invalid> {1700000000 + i} +0000\n"
+            f"data 1\nx\nfrom refs/heads/main\n\n" for i, name in enumerate(names))
+        subprocess.run(["git", "-C", str(self.root), "fast-import", "--quiet"], input=stream.encode(),
+                       stdin=None, capture_output=True, check=True)
+
+    def spy_on_git(self):
+        """Record the arguments of every Git invocation made by project.py."""
+        real, calls = project._git, []
+
+        def spy(cwd, *args, **kwargs):
+            calls.append(args)
+            return real(cwd, *args, **kwargs)
+        return patch.object(project, "_git", side_effect=spy), calls
+
+    def pending_rules(self, names):
+        return [{"until": make_condition(self.root, "branch_merged", name)} for name in names]
 
     def test_paths_in_plain_folder(self):
         child = self.root / "app"
@@ -180,6 +201,108 @@ class ProjectTests(unittest.TestCase):
         self.git("merge", "--ff-only", first)
         self.git("branch", "-D", "redesign")
         self.assertFalse(condition_met(self.root, expiry))
+
+    def test_many_tracked_anchors_use_one_limited_listing_per_transaction(self):
+        self.init_repo()
+        names = ["pkg/mod%d.py" % i for i in range(60)] + ["top.py"]
+        (self.root / "pkg").mkdir()
+        for name in names + ["decoy.py"]:
+            (self.root / name).write_text("x = 1\n")
+        self.git("add", ".")
+        rules = [{"anchor": capture_anchor(self.root, name)} for name in names]
+        self.assertTrue(all(rule["anchor"]["tracked"] for rule in rules))
+
+        def stale():
+            return [anchor_stale(self.root, rule["anchor"]) for rule in rules]
+        patcher, calls = self.spy_on_git()
+        with patcher, git_evidence(self.root, rules):
+            self.assertFalse(any(stale()))
+        self.assertEqual([call[0] for call in calls], ["ls-files"])
+        self.assertNotIn("decoy.py", calls[0])
+        self.assertEqual(len([arg for arg in calls[0] if arg.endswith(".py")]), len(names))
+        # The file stays on disk, so only the index can say it left the project.
+        self.git("rm", "-q", "--cached", "pkg/mod7.py")
+        patcher, calls = self.spy_on_git()
+        with patcher, git_evidence(self.root, rules):
+            self.assertEqual([i for i, flag in enumerate(stale()) if flag], [7])
+        self.assertEqual(len(calls), 1)
+        # Without a transaction nothing is remembered: this is a fresh answer.
+        self.git("add", "pkg/mod7.py")
+        self.assertFalse(any(stale()))
+
+    def test_shared_target_ancestry_is_batched_across_distinct_tips(self):
+        self.init_repo()
+        names = ["topic%d" % i for i in range(100)]
+        self.branches(names)
+        base = self.git("rev-parse", "main")
+        tips = dict(line.split() for line in self.git(
+            "for-each-ref", "--format=%(refname:short) %(objectname)", "refs/heads/topic*").splitlines())
+        rules = [{"until": {"kind": "branch_merged", "value": name, "target": "main", "base_tip": base,
+                            "tip": tips[name], "local_feature": True}} for name in names]
+        self.git("switch", "-q", "main")
+        self.git("merge", "-q", "--no-edit", *names[:10])
+        expected = [True] * 10 + [False] * 90
+        patcher, calls = self.spy_on_git()
+        with patcher, git_evidence(self.root, rules):
+            verdicts = [condition_met(self.root, rule["until"]) for rule in rules]
+        self.assertEqual(verdicts, expected)
+        self.assertLessEqual(len(calls), 5, [call[0] for call in calls])
+        self.assertNotIn("merge-base", [call[0] for call in calls])
+        # Batching must agree with the plain one-question-at-a-time answers.
+        self.assertEqual([condition_met(self.root, rule["until"]) for rule in rules], expected)
+
+    def test_unavailable_baseline_never_proves_expiry(self):
+        self.init_repo()
+        names = ["done%d" % i for i in range(4)]
+        self.branches(names)
+        rules = self.pending_rules(names)
+        self.git("merge", "-q", "--no-edit", *names)
+        main_tip = self.git("rev-parse", "main")
+        self.assertIsNone(project._check_ancestor(self.root, main_tip, "1" * 40))
+        self.assertIsNone(project._check_ancestor(self.root, main_tip, "--all"))
+        self.assertIs(project._check_ancestor(self.root, rules[0]["until"]["tip"], main_tip), True)
+        self.assertIs(project._check_ancestor(self.root, main_tip, rules[0]["until"]["tip"]), False)
+        good = [dict(rule["until"]) for rule in rules]
+        self.assertTrue(all(condition_met(self.root, c) for c in good))
+        for label, baseline in (("absent object", "1" * 40), ("malformed", "main")):
+            with self.subTest(baseline=label):
+                for rule in rules:
+                    rule["until"]["base_tip"] = baseline
+                self.assertFalse(any(condition_met(self.root, rule["until"]) for rule in rules))
+                with git_evidence(self.root, rules):
+                    self.assertFalse(any(condition_met(self.root, rule["until"]) for rule in rules))
+        # A missing baseline is established now, so it cannot show a later merge.
+        del rules[0]["until"]["base_tip"]
+        self.assertFalse(condition_met(self.root, rules[0]["until"]))
+        self.assertEqual(rules[0]["until"]["base_tip"], main_tip)
+
+    def test_mixed_merge_rename_and_reused_names_in_one_batch(self):
+        self.init_repo()
+        names = ["merged", "renamed", "reused", "pending"]
+        self.branches(names)
+        rules = self.pending_rules(names)
+        self.git("commit", "--allow-empty", "-qm", "base moves")
+        landed = self.git("rev-parse", "main")
+        self.git("merge", "-q", "--no-ff", "-m", "merge", "merged")
+        self.git("branch", "-m", "renamed", "elsewhere")
+        self.git("merge", "-q", "--no-ff", "-m", "merge renamed", "elsewhere")
+        self.git("branch", "-D", "merged", "elsewhere", "reused")
+        # The old name now marks work that reached main after the rule was made.
+        self.git("branch", "reused", landed)
+
+        def verdicts():
+            return [condition_met(self.root, rule["until"]) for rule in rules]
+        before = json.loads(json.dumps(rules))
+        patcher, calls = self.spy_on_git()
+        with patcher, git_evidence(self.root, rules):
+            self.assertEqual(verdicts(), [True, True, False, False])
+        # Tips of deleted or renamed branches are not live refs, so they get
+        # individual checks; the live ones still share a bounded number of listings.
+        self.assertLessEqual([call[0] for call in calls].count("for-each-ref"), 4)
+        # Same answers one question at a time, and the reused name added no evidence.
+        rules[:] = before
+        self.assertEqual(verdicts(), [True, True, False, False])
+        self.assertEqual(rules[2]["until"]["tip"], before[2]["until"]["tip"])
 
 
 if __name__ == "__main__":

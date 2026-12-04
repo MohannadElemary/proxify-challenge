@@ -2,12 +2,15 @@
 
 Run: python3 -B -m unittest discover -s solution/tests
 """
+import fcntl
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 PLUGIN = Path(__file__).resolve().parents[1]
@@ -43,15 +46,17 @@ class Project:
             git(self.root, "init", "-q")
             git(self.root, "add", "-A")
         self.test = test
+        self.printed = []  # Everything the hook said to Claude Code, to check nothing is echoed.
 
-    def hook(self, event_name, session="session-a", raw=None, **fields):
+    def hook(self, event_name, session="session-a", raw=None, script=None, env=None, **fields):
         event = dict({"hook_event_name": event_name, "session_id": session, "cwd": str(self.root),
                       "transcript_path": "/nonexistent/transcript.jsonl"}, **fields)
         data = raw if raw is not None else json.dumps(event).encode()
-        result = subprocess.run([sys.executable, "-B", str(SCRIPTS / "hooks.py")], input=data,
-                                capture_output=True, timeout=60, env=clean_env())
+        result = subprocess.run([sys.executable, "-B", str(script or SCRIPTS / "hooks.py")], input=data,
+                                capture_output=True, timeout=60, env=clean_env(**(env or {})))
         self.test.assertEqual(result.returncode, 0)
         self.test.assertEqual(result.stderr, b"")
+        self.printed.append(result.stdout.decode())
         if not result.stdout.strip():
             return None
         output = json.loads(result.stdout)
@@ -85,6 +90,21 @@ class Project:
     def ledger_text(self):
         found = list(self.root.glob(".git/accord/memory.json")) + list(self.root.glob(".accord/memory.json"))
         return found[0].read_text() if found else ""
+
+    def write_env(self, text):
+        (self.root / ".env").write_text(text)
+
+    def read_result(self, path, content, session="session-a", **file):
+        return self.hook("PostToolUse", session=session, tool_name="Read",
+                         tool_input={"file_path": str(self.root / path)},
+                         tool_response={"type": "text", "file": dict(
+                             {"filePath": str(self.root / path), "content": content, "numLines": 1,
+                              "startLine": 1, "totalLines": 1}, **file)})
+
+    def remember_denied(self, session="session-a", **extra):
+        output = self.hook("PreToolUse", session=session, tool_name=SERVER + "remember",
+                           tool_input=dict(FREEZE), tool_use_id="remember-1", **extra)
+        return bool(output) and output["permissionDecision"] == "deny"
 
 
 class Mcp:
@@ -276,6 +296,248 @@ class HookWireTests(unittest.TestCase):
         self.assertIsNone(project.hook("SessionStart", cwd="relative/path", source="startup"))
 
 
+CANARY = "maple-orchard-lantern"  # A dotenv value that looks like nothing in particular.
+
+
+class ToolResultWireTests(unittest.TestCase):
+    """Tool results and tool input are screened before anything can be kept or learned."""
+
+    def clean_project(self, env=True):
+        project = Project(self)
+        if env:
+            project.write_env(f"DB_PASSWORD={CANARY}\nAPP_NAME=orchard\n")
+        project.prompt("Run the tests please")
+        self.assertFalse(project.remember_denied())
+        return project
+
+    def assert_nothing_echoed(self, project):
+        self.assertNotIn(CANARY, "".join(project.printed))
+        self.assertNotIn(CANARY, project.ledger_text())
+        self.assertNotIn("session-a", project.ledger_text())
+
+    def test_ordinary_tool_use_keeps_capture_and_failure_learning(self):
+        project = self.clean_project()
+        project.hook("PreToolUse", tool_name="Read", tool_input={"file_path": str(project.root / "docs/guide.md")})
+        # A file name or protocol field that merely looks private is not content.
+        project.read_result("docs/guide.md", "# Guide\n")
+        project.read_result(".env.example", "APP_NAME=\n", numLines=1)
+        project.hook("PostToolUse", tool_name="Grep", tool_input={"pattern": "Guide"},
+                     tool_response={"mode": "files_with_matches", "numFiles": 1, "durationMs": 3,
+                                    "filenames": [str(project.root / "secrets.md"), ".env.local"]})
+        self.assertEqual(project.bash("ls", ok=True, stdout="docs\nweb\n", durationMs=4,
+                                      persistedOutputPath="/tmp/token.txt"), "")
+        self.assertFalse(project.remember_denied())
+        project.bash("npm test", ok=False)
+        project.read_result("docs/guide.md", "# Guide\n")
+        self.assertIn("learned a command repair", project.bash("npm run test", ok=True, stdout="2 passed"))
+        self.assert_nothing_echoed(project)
+
+    def test_known_literal_in_an_ordinary_result_revokes_capture(self):
+        shown = {
+            "bash": lambda p, s: p.bash("cat notes.txt", ok=True, session=s, stdout=f"token is {CANARY}\n"),
+            "bash stderr": lambda p, s: p.bash("make", ok=True, session=s, stderr=f"warning {CANARY}"),
+            "read": lambda p, s: p.read_result("docs/guide.md", f"# Guide\nuse {CANARY}\n", session=s),
+            "grep": lambda p, s: p.hook("PostToolUse", session=s, tool_name="Grep", tool_input={"pattern": "x"},
+                                        tool_response={"mode": "content", "content": f"docs/guide.md:2:{CANARY}"}),
+            "failure": lambda p, s: p.hook("PostToolUseFailure", session=s, tool_name="Bash",
+                                           tool_input={"command": "make"}, error=f"Exit code 2\n{CANARY}"),
+        }
+        for label, action in shown.items():
+            with self.subTest(label):
+                project = self.clean_project()
+                action(project, "session-a")
+                self.assertTrue(project.remember_denied(), label)
+                self.assertTrue(project.remember_denied(session="session-a"), label)
+                project.prompt("We keep the shared formatter because it keeps diffs small")  # A new turn is clean.
+                self.assertFalse(project.remember_denied(), label)
+                self.assert_nothing_echoed(project)
+
+    def test_credential_shaped_result_revokes_capture_without_a_dotenv_file(self):
+        project = self.clean_project(env=False)
+        url = "://".join(["https", "ci:hunter22@example.invalid/x.git"])  # Built here: no literal in the repo.
+        project.bash("git remote -v", ok=True, stdout=f"origin {url} (fetch)")
+        self.assertTrue(project.remember_denied())
+        self.assertNotIn("hunter22", "".join(project.printed) + project.ledger_text())
+        project.prompt("Run the tests please")
+        project.bash("npm test", ok=True, stdout="a1b2c3d4e5f60718293a4b5c6d7e8f9012345678 passed 1700000000")
+        self.assertFalse(project.remember_denied())  # Commit ids and timestamps are ordinary output.
+
+    def test_unreadable_dotenv_revokes_a_clean_turn_before_any_tool_runs(self):
+        project = self.clean_project(env=False)
+        (project.root / ".env").write_text('API_KEY="never closed\n')
+        read = {"tool_name": "Read", "tool_input": {"file_path": str(project.root / "docs/guide.md")}}
+        self.assertIsNone(project.hook("PreToolUse", **read))
+        self.assertTrue(project.remember_denied())
+        project.prompt("Run the tests please")  # The next prompt cannot be vetted either.
+        self.assertTrue(project.remember_denied())
+        (project.root / ".env").write_text("APP_NAME=orchard\n")
+        project.prompt("Run the tests please")
+        self.assertFalse(project.remember_denied())
+
+    def test_dotenv_that_turns_unreadable_after_a_result_revokes_too(self):
+        project = self.clean_project(env=False)
+        (project.root / ".env").write_text('API_KEY="never closed\n')
+        project.read_result("docs/guide.md", "# Guide\n")
+        self.assertTrue(project.remember_denied())
+
+    def test_tainted_failure_is_never_resurrected_by_a_later_clean_turn(self):
+        for label, leak in (("result", lambda p: p.read_result("docs/guide.md", CANARY)),
+                            ("input", lambda p: p.hook("PreToolUse", tool_name="Read",
+                                                       tool_input={"file_path": str(p.root / ".env")}))):
+            with self.subTest(label):
+                project = self.clean_project()
+                project.bash("npm test", ok=False)
+                leak(project)
+                project.prompt("Run the tests please")
+                self.assertEqual(project.bash("npm run test", ok=True), "")
+                self.assertEqual(json.loads(project.ledger_text()).get("failures"), {})
+                self.assertNotIn("observed", project.ledger_text())
+                self.assert_nothing_echoed(project)
+
+    def test_failure_whose_own_output_leaks_is_not_remembered(self):
+        project = self.clean_project()
+        project.hook("PostToolUseFailure", tool_name="Bash", tool_input={"command": "npm test"},
+                     error=f"Exit code 1\n{CANARY}")
+        project.prompt("Run the tests please")
+        self.assertEqual(project.bash("npm run test", ok=True), "")
+        self.assertNotIn("observed", project.ledger_text())
+        self.assert_nothing_echoed(project)
+
+    def test_unsupported_results_cannot_bridge_unrelated_commands(self):
+        for label, result in (("background", {"backgroundTaskId": "bg1"}), ("interrupted", {"interrupted": True}),
+                              ("error", {"is_error": True}), ("not an object", None)):
+            with self.subTest(label):
+                project = self.clean_project(env=False)
+                project.bash("npm test", ok=False)
+                if result is None:
+                    project.hook("PostToolUse", tool_name="Bash", tool_input={"command": "sleep 1"},
+                                 tool_response="done")
+                else:
+                    project.bash("npm run lint", ok=True, **result)
+                self.assertEqual(project.bash("npm run test", ok=True), "", label)
+                self.assertNotIn("observed", project.ledger_text())
+        project = self.clean_project(env=False)
+        project.bash("npm test", ok=False)
+        project.bash("npm run lint", ok=False, is_interrupt=True)
+        self.assertEqual(project.bash("npm run test", ok=True), "")
+        self.assertNotIn("observed", project.ledger_text())
+
+    def test_nothing_derived_from_results_is_persisted(self):
+        project = self.clean_project()
+        project.bash("npm test", ok=False)
+        project.read_result("docs/guide.md", f"line one\n{CANARY}\n")
+        project.bash("npm run test", ok=True, stdout=CANARY)
+        state = json.loads(project.ledger_text())
+        self.assertLessEqual(set(state), {"version", "rules", "failures", "clean_turns", "shown", "written_guards"})
+        self.assertEqual((state["rules"], state["failures"], state.get("shown", {})), ([], {}, {}))
+        self.assertNotIn(CANARY, json.dumps(state))
+        # Only a clean flag exists per session, and it is gone for the tainted turn.
+        self.assertEqual(state.get("clean_turns", []), [])
+
+    def test_clean_session_keeps_working_after_other_sessions_are_tainted(self):
+        project = self.clean_project()
+        project.prompt("Run the tests please", session="session-b")
+        project.read_result("docs/guide.md", CANARY, session="session-b")
+        self.assertTrue(project.remember_denied(session="session-b"))
+        self.assertFalse(project.remember_denied(session="session-a"))
+
+
+class RecallScopeWireTests(unittest.TestCase):
+    def test_session_started_in_a_nested_console_still_recalls_scoped_rules(self):
+        project = Project(self)
+        project.mcp().call("remember", **FREEZE)
+        for name in ("web", "docs", "web/checkout", "web/checkout/deep"):
+            (project.root / name).mkdir(exist_ok=True)
+        for name in ("web", "docs", "web/checkout", "web/checkout/deep"):
+            with self.subTest(name):
+                cwd = str(project.root / name)
+                named = project.context("UserPromptSubmit", session="named-" + name, cwd=cwd,
+                                        prompt="Please tweak the checkout button colour")
+                self.assertIn("Leave the checkout page alone", named)
+                self.assertIn("Dana", named)
+                self.assertEqual(named.count("Leave the checkout page alone"), 1)
+        # The folder is only a hint: an unrelated question in an unrelated folder gets no rule.
+        quiet = project.context("UserPromptSubmit", cwd=str(project.root / "docs"), prompt="What can I change here?")
+        self.assertNotIn("checkout", quiet)
+        # Inside the scoped folder the hint still finds the rule without any named cue.
+        inside = project.context("UserPromptSubmit", session="here", cwd=str(project.root / "web/checkout"),
+                                 prompt="What can I change here?")
+        self.assertIn("Leave the checkout page alone", inside)
+
+    def test_each_worktree_keeps_its_own_ledger(self):
+        project = Project(self)
+        git(project.root, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "init")
+        linked = project.root.parent / (project.root.name + "-linked")
+        git(project.root, "worktree", "add", "-q", str(linked), "-b", "side")
+        self.addCleanup(shutil.rmtree, linked, True)
+        project.mcp().call("remember", **FREEZE)
+        (linked / "web" / "checkout" / "deep").mkdir(parents=True)
+        self.assertIn("1 active decision", project.context("SessionStart", source="startup"))
+        beside = project.context("SessionStart", source="startup", cwd=str(linked / "web" / "checkout" / "deep"))
+        self.assertNotIn("active decision", beside)
+        prompt = project.context("UserPromptSubmit", cwd=str(linked / "web"), prompt="tweak the checkout button")
+        self.assertNotIn("Leave the checkout page alone", prompt)
+
+
+class CaptureGateWireTests(unittest.TestCase):
+    """Accord's own capture tool is denied whenever the check cannot say yes."""
+
+    def clean(self):
+        project = Project(self)
+        project.prompt("We keep using the shared formatter because it keeps diffs small")
+        self.assertFalse(project.remember_denied())
+        return project
+
+    def test_denied_when_the_event_is_malformed_or_incomplete(self):
+        project = self.clean()
+        # A clean turn is let through whatever the arguments look like: the server validates them.
+        self.assertIsNone(project.hook("PreToolUse", tool_name=SERVER + "remember", tool_input="text"))
+        # Anything else is denied, including a payload too malformed to say which turn it belongs to.
+        for fields in ({"tool_input": "text"}, {"tool_input": None}, {"tool_input": [1]}, {}):
+            output = project.hook("PreToolUse", session="never-prompted", tool_name=SERVER + "remember", **fields)
+            self.assertEqual(output["permissionDecision"], "deny", fields)
+        output = project.hook("PreToolUse", tool_name=SERVER + "remember", cwd="relative", tool_input={})
+        self.assertEqual(output["permissionDecision"], "deny")
+        output = project.hook("PreToolUse", session="", tool_name=SERVER + "remember", tool_input={})
+        self.assertEqual(output["permissionDecision"], "deny")
+
+    def test_denied_when_the_ledger_cannot_be_read(self):
+        project = self.clean()
+        (project.root / ".git" / "accord" / "memory.json").write_text("{not json")
+        self.assertTrue(project.remember_denied())
+        project.hook("PostToolUse", tool_name="Read", tool_input={}, tool_response={"content": "x"})
+
+    def test_denied_when_the_event_cannot_be_parsed(self):
+        project = self.clean()
+        name = SERVER + "remember"
+        nested = b'{"tool_name": "' + name.encode() + b'", "tool_input": ' + b"[" * 200000
+        for raw in (nested, ('{"tool_name": "%s", "tool_input": {' % name).encode(), b"\xff" + name.encode()):
+            output = project.hook("PreToolUse", raw=raw)
+            self.assertEqual(output["permissionDecision"], "deny")
+        self.assertIsNone(project.hook("PreToolUse", raw=b"[" * 200000))
+
+    def test_denied_when_accord_cannot_start(self):
+        project = self.clean()
+        lonely = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, lonely, True)
+        shutil.copy(SCRIPTS / "hooks.py", lonely / "hooks.py")
+        self.assertTrue(project.remember_denied(script=lonely / "hooks.py"))
+        self.assertIsNone(project.hook("UserPromptSubmit", script=lonely / "hooks.py", prompt="hello"))
+        self.assertIsNone(project.hook("PostToolUse", script=lonely / "hooks.py", tool_name="Bash",
+                                       tool_input={"command": "npm test"}, tool_response={"interrupted": False}))
+
+    def test_denied_when_the_ledger_lock_is_stuck(self):
+        project = self.clean()
+        descriptor = os.open(project.root / ".git" / "accord" / "lock", os.O_RDWR)
+        self.addCleanup(os.close, descriptor)
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        started = time.monotonic()
+        self.assertTrue(project.remember_denied(env={"ACCORD_GATE_SECONDS": "1"}))
+        self.assertLess(time.monotonic() - started, 8)
+        fcntl.flock(descriptor, fcntl.LOCK_UN)
+        self.assertFalse(project.remember_denied())
+
+
 class McpWireTests(unittest.TestCase):
     def test_handshake_ping_and_tool_list(self):
         server = Project(self).mcp()
@@ -391,6 +653,9 @@ class ManifestTests(unittest.TestCase):
         self.assertEqual(set(hooks), {"SessionStart", "UserPromptSubmit", "PreToolUse",
                                       "PostToolUse", "PostToolUseFailure"})
         self.assertIn(SERVER + "remember", hooks["PreToolUse"][0]["matcher"].split("|"))
+        # Results that carry file or command content are screened; failures only come from Bash.
+        self.assertEqual(set(hooks["PostToolUse"][0]["matcher"].split("|")), {"Bash", "Read", "Grep"})
+        self.assertEqual(hooks["PostToolUseFailure"][0]["matcher"], "Bash")
         for groups in hooks.values():
             for hook in groups[0]["hooks"]:
                 self.assertEqual(hook["command"], 'python3 -B "${CLAUDE_PLUGIN_ROOT}/scripts/hooks.py"')

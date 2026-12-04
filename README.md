@@ -1,116 +1,60 @@
-# Never say it twice – build a Claude Code plugin that gives Claude a project memory
+# Accord
 
-Everything you need to build and submit: the spec, the folder your plugin goes in and one command to run it. Questions go to the [#hackathon-2026](https://proxify.slack.com/archives/C0CM2646JDD) channel in the network Slack.
+Accord gives Claude Code a memory for project decisions. Tell Claude, “Leave the spring card alone until print review approves it. The printer is working from that copy.” In a fresh session, opening the card brings back the decision, who made it, and why. Once you report approval, the hold ends.
 
-## The problem
+[Watch the 65-second Orchard demo](demo/accord.mp4). Two real Claude sessions agree and recall a print hold. The recording shows the saved record, replays edit attempts through the actual guard, releases the hold, and captures a working replacement for a failed test command.
 
-Every Claude Code session starts from zero. You agree something in passing, explain why a habit exists, say "leave that page alone until the redesign is merged", and the next session knows none of it. Pasting every remark into `CLAUDE.md` doesn't fix it: one-day remarks become permanent orders, lines go stale when the code moves, and a rule sits in a file Claude never opens at the moment it matters.
+## Try it
 
-Build a plugin that learns a project while you work, notices when something stops being true, and brings back the right thing at the moment it matters.
-
-## In this repo
-
-```
-solution/          your plugin: build everything here
-.claude-plugin/    lets anyone install your plugin from this repo (points at solution/)
-try-plugin         tries your plugin on another project, with nothing of your own setup
-check              checks the repo before you hand it in
-README.md          this spec
-CLAUDE.md          tells your Claude to keep your work log
-.worklog/          your work log: Claude adds a short entry after each reply (a hidden folder: ls -a)
-```
-
-`solution/` holds only a plugin manifest (`.claude-plugin/plugin.json`). How you structure your plugin inside it is up to you. `.claude-plugin/marketplace.json` at the top lets anyone install your plugin from your repo in one step: change the owner name in it, and rename the plugin in both files if you like.
-
-Clone this repo to start. Your first commit comes after kick-off.
-
-## Build it, then try it
-
-You use Claude two ways in this challenge:
-
-| | Build your plugin | Try your plugin |
-|---|---|---|
-| Command | `claude`, in this repo | `./try-plugin ~/some-project` |
-| Claude has | your own setup, as you normally work | only your plugin, nothing of yours |
-
-**Build** with Claude the way you always do: start `claude` from the top of this repo. `CLAUDE.md` has it keep your work log in `.worklog/`.
-
-**Try** your plugin on a project the way someone who installs it would: on any project of your own, or a public repo you clone.
+From this checkout, start Claude in a different project. The starter launcher turns off Claude's built-in auto-memory and leaves out personal plugins and settings. Accord needs Claude Code and Python 3.9 or later on macOS or Linux. It uses the Python standard library.
 
 ```bash
-./try-plugin ~/some-project              # Claude in that project, with only your plugin
-./try-plugin ~/some-project --resume     # any claude option works after the folder
+./try-plugin ~/some-project
 ```
 
-`try-plugin` loads your plugin and the project's own `CLAUDE.md` and settings, and leaves out your own `CLAUDE.md`, settings, hooks, plugins, skills, MCP servers, claude.ai connectors and Claude's auto memory. That's how we run your plugin in the final round. Your own setup can make a plugin look better than it is: a rule already in your personal `CLAUDE.md` passes without your plugin doing anything. Restart it after you change your plugin.
+To install from disk, run `/plugin marketplace add /absolute/path/to/proxify-challenge` followed by `/plugin install accord@accord` inside Claude Code. Once the repository is published under the name below, the one-step install is:
 
-`try-plugin` is a helper, not a rule: one example of how to try your plugin. Run it any other way you like; the comments at the top of the file show the command by hand and a few other ways.
+```
+/plugin install accord --marketplace MohannadElemary/proxify-challenge
+```
 
-Before you hand in, run `./check`.
+## Working with Accord
 
-You need macOS or Linux, git, and Claude Code signed in with your own login. Building and trying your plugin uses your own Claude usage, plus any model calls your plugin makes.
-
-## Helpful guides
-
-Building a Claude Code plugin:
-- [Plugins overview](https://code.claude.com/docs/en/plugins/overview): what a plugin is and what it can hold (hooks, skills, agents, commands, MCP servers).
-- [Plugin manifest reference](https://code.claude.com/docs/en/plugins/manifest-reference): every field of `plugin.json`.
-- [Hooks guide](https://code.claude.com/docs/en/hooks-guide) and [hooks reference](https://code.claude.com/docs/en/hooks): every hook event, what it receives and what it can answer.
-- [Memory](https://code.claude.com/docs/en/memory): how Claude Code finds and loads `CLAUDE.md` files and rules, and when.
-
-From Proxify's [Agentic Engineering](https://agentic.proxify.io) guide:
-- [Make It Yours](https://agentic.proxify.io/setup/make-it-yours): set up a plugin workspace of your own, and what belongs in it.
-- [Writing CLAUDE.md](https://agentic.proxify.io/setup/claude-md): what makes an instruction file work, and what makes it worse than none.
-- [Context Distribution](https://agentic.proxify.io/patterns/distribution): how knowledge reaches an agent at the right time, through `CLAUDE.md`, skills and agents.
-- [Hooks Playbook](https://agentic.proxify.io/setup/hooks-playbook): patterns for combining hooks, and when to block rather than remind.
-- [Secrets & Sandboxing](https://agentic.proxify.io/setup/secrets-safety): which settings actually keep a secret away from the model.
-
-## The six jobs
-
-Your plugin is scored on these six jobs. How it does them is your design: hooks, prompts, skills, agents, commands and model calls are all allowed, in any mix.
-
-| Job | It must |
+| While you work | What happens |
 |---|---|
-| Remember what was agreed, and why | Keep a decision made in passing, with who said it, when and the reason behind it, and bring it back in a later session. |
-| Know when a rule stops applying | End a rule when its condition is met, and notice when an instruction has gone stale because the code moved. |
-| Apply a rule only where it belongs | Bring a rule up in the folder, task or moment it's meant for, and leave it out everywhere else. |
-| Learn from what went wrong | When something fails, remember how the project really works so the next session doesn't fail the same way. |
-| Keep the instructions clean | Replace an outdated line instead of adding one that contradicts it. Keep the files short, with no duplicates. |
-| Stop a rule being broken again | When a written rule keeps getting broken, block the action rather than repeat the reminder. |
+| You agree to a convention in passing, including “yes, let's do that.” | The Claude already in the conversation distills the decision, speaker, rationale, and scope. Accord timestamps it. |
+| You ask about a task or open a file. | Local hooks select up to four decisions using task cues, the current folder, and file paths. Opening an unrelated folder leaves its rules out of the conversation. |
+| A condition changes. | A date, the presence or absence of a named file, or a locally verifiable Git merge can end a rule. A named human milestone closes when you confirm it. If a file moves, Accord pauses the rule until its anchor returns or you re-scope it. |
+| A command fails and a replacement succeeds. | For recognized commands with the same purpose, in the same session and folder, Accord records the working command and the evidence. A later success with the original command retires the workaround. |
+| You correct a decision. | Accord replaces the existing record. If the old instruction lives in your project's `CLAUDE.md`, Claude can replace that line through its normal Edit permission. |
+| The same prohibited action keeps being attempted. | The first two attempts receive warnings. The third and subsequent attempts are denied before execution. Guards cover explicit command or path holds and straightforward prohibitions already written in applicable `CLAUDE.md` files. |
 
-In the final round we play your plugin through moments like these on a project you haven't seen, on our account.
+Use `/accord:memory` to inspect or tidy the ledger. Claude has four tools available through a local stdio MCP server: `remember`, `recall`, `retire`, and `forget`. Retiring preserves the decision's history. Forgetting removes the record.
 
-**Never keep a secret.** If anything your plugin keeps between sessions holds a secret (an `.env` value, a key, a token), that try scores 0.
+## What is stored
 
-## Extensions
+In Git, the ledger lives in `<worktree git directory>/accord/memory.json`. Linked worktrees have separate memories. Outside Git it lives in `<project>/.accord/memory.json`. Each directory contains a lock file. Accord creates the directory with mode `0700`, creates owner-only files, and replaces the ledger atomically. The human instruction files change only when the host Claude performs an edit.
 
-Done with the six jobs? Go further with features of your own, and show each one in your video. Extensions don't add points, but if two shortlisted entries are tied, the one with more extensions wins. Some ideas:
+The ledger holds up to 100 decisions, including their provenance, retrieval cues, conditions and guard counters. File anchors record existence, type and tracking status. Session bookkeeping uses digests. A recognized failed command can be paired with a successful replacement for 15 minutes. Use the inspector from this checkout to see the exact path and all active, stale and retired decisions.
 
-- Turn a command that keeps failing into an instruction, not only what the person types.
-- Retire instructions that never matter.
-- Replay a corrected moment with and without an instruction, and keep it only if the outcome changes.
-- Back an instruction with a check, such as a test or a lint rule, where one fits.
+```bash
+python3 -B solution/scripts/inspect_memory.py --project ~/some-project --location
+python3 -B solution/scripts/inspect_memory.py --project ~/some-project --all
+```
 
-## Submission checklist
+## Privacy and limits
 
-| Item | What we need |
-|---|---|
-| Repository | This repo with your plugin in `solution/`, pushed to your own public repo. Anyone can install your plugin from it with `/plugin install <name> --marketplace <owner>/<repo>`. |
-| README | Replaces this file: what your plugin does, how to install it, and what it writes where. |
-| Demo video | Up to 3 minutes, screen recording only, on a project of your own. Show something being caught, what your plugin kept and where it went. Host it anywhere (YouTube, Vimeo, Loom) and send the link. |
-| Work log | `.worklog/`, kept by your Claude as you work. `CLAUDE.md` sets it up; you don't write it by hand. Keep the Work log section of `CLAUDE.md` as it came. |
-| Git history | Keep it as it is: don't squash, rebase or force-push. |
+**The plugin initiates zero network or model calls.** Claude Code uses its usual model for the conversation. Accord processes hook events locally and stores short, validated fields. It never copies transcripts, raw prompts, command output, or error messages into memory.
 
-We score your repo's main branch as it stands at the submission deadline.
+Before a write, Accord checks for credential patterns, sensitive filenames, private paths, email addresses, and literal values from root-level `.env` and `.env.*` files. It reads those literals in memory only. A sensitive prompt or tool input closes capture for the turn. An unlabelled secret absent from those files can evade heuristic detection.
 
-Run `./check` and fix every FAIL before you submit. Submit your entry in the hackathons app.
+Recall depends on the host choosing good task cues. Guards recognize the supported edit tools, common literal shell writes, and a fixed vocabulary of development commands. Arbitrary shell scripts and complex pipelines fall outside their scope. Merge expiry requires proof from local Git ancestry. Squash merges may need human confirmation.
 
-## Rules reminder
+## Verification
 
-- Solo.
-- Claude Code only: we run your plugin in Claude Code, on our account.
-- No client code or client data in your repo, your video or your examples.
-- Plain code: no obfuscation, and explain any network call in your README. We read every entry before we run it.
-- Your plugin may edit `CLAUDE.md`. In the final round, the person accepts every change your plugin proposes.
-- Your first commit comes after kick-off. Public templates and libraries are fine; your own earlier code isn't, unless it's a public plugin or skill you wrote that other people already use.
-- Deadline: Wed 9 Dec, 09:00 CET. Results come on Mon 14 Dec, 12:00 CET.
+With Claude Code 2.1.335, a control session answered “Unknown” about a release nickname. After one agreement, a fresh Accord session recalled both the name and the rationale. In separate live checks a fresh session selected the working test command, a third prohibited write left the file at its second value, and a repeated correction preserved the adjacent line in `CLAUDE.md`.
+
+```bash
+python3 -B -m unittest discover -s solution/tests
+./check
+```

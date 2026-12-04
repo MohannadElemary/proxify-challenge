@@ -360,6 +360,7 @@ class NaturalCredentialTests(unittest.TestCase):
                 self.assertTrue(safe_text(text))
                 self.assertFalse(sensitive_input(text))
 
+
     def test_policy_and_technical_term_carve_outs_are_exact(self):
         for text in ("Never log credentials and thyme", "Never log credentials for thyme",
                      "Never log credentials in thyme", "Log credentials", "Use the access key",
@@ -383,6 +384,39 @@ class NaturalCredentialTests(unittest.TestCase):
         for value in ("packages/web/.env.local", "packages/web/../../x", "/packages/web", ".accord/memory.json",
                       "packages/.ACCORD/x", "packages/web/id_rsa", "packages/web/./src"):
             self.assertFalse(safe_path(value), value)
+
+
+class AuthorizationProseTests(unittest.TestCase):
+    PROSE = "Keep authorization checks in policies when editing a training plan."
+    STILL_BLOCKED = (
+        "Authorization",
+        "Authorization: abc",
+        "Authorization abc",
+        "Authorization: checks in policies",
+        "Authorization checks header",
+        "Authorization checks header value",
+        "Keep authorization checks in policies",
+        "Authorization: checks in policies when editing a training plan.",
+        "Keep authorization checks in policies when editing a training plan. Authorization: abc",
+        "Authorization: abc\nKeep authorization checks in policies when editing a training plan.",
+        "Keep authorization checks in policies when editing the password thyme.",
+        "Keep authorization checks in policies when editing the token thyme.",
+        "Upkeep authorization checks in policies when editing a training plan.",
+    )
+
+    def test_plain_prose_passes_both_layers(self):
+        self.assertTrue(safe_text(self.PROSE))
+        self.assertFalse(sensitive_input(self.PROSE))
+
+    def test_header_and_loose_forms_still_block_both_layers(self):
+        for text in self.STILL_BLOCKED:
+            with self.subTest(text=text):
+                self.assertFalse(safe_text(text))
+                self.assertTrue(sensitive_input(text))
+
+    def test_known_literal_still_blocks_prose(self):
+        self.assertTrue(sensitive_input(self.PROSE, {"policies"}))
+        self.assertTrue(sensitive_input(self.PROSE, {"training"}))
 
 
 if __name__ == "__main__":

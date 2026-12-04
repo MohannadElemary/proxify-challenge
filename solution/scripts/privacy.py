@@ -69,6 +69,9 @@ _NO_LITERAL_POLICY = re.compile(
     r"(?:credentials?|secrets?|passwords?|tokens?|api keys?)"
     r"(?: (?:in|to) (?:logs|log files|the (?:logs|repository)))?[.!]?", re.I,
 )
+_AUTHZ_PROSE = re.compile(
+    r"(?<=\bkeep )authorization(?= checks in policies when editing (?:a|an|the) )", re.I
+)
 
 
 def _credential_text(text):
@@ -76,7 +79,8 @@ def _credential_text(text):
     # code nouns, never the surrounding words that could contain a literal.
     sentences = re.split(r"(?<=[.!?])\s+|\n+", text.strip())
     kept = [item for item in sentences if not _NO_LITERAL_POLICY.fullmatch(item.strip())]
-    return _TECHNICAL_TERM.sub("identifier", " ".join(kept))
+    # Mask only the public word in this one idiom; every other word stays visible.
+    return _TECHNICAL_TERM.sub("identifier", _AUTHZ_PROSE.sub("identifier", " ".join(kept)))
 
 
 def _opaque(text):

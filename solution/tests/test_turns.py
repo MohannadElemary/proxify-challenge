@@ -7,7 +7,8 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import privacy
-from ledger import transaction
+from actions import observe_command
+from ledger import LedgerError, remember, transaction
 from project import project_root
 from turns import capture_allowed, mark_turn, taint_tool
 
@@ -67,7 +68,7 @@ def _tree(root, files):
 class NestedAdmissionTests(unittest.TestCase):
     def test_nested_dotenv_words_block_prompts_but_unrelated_words_pass(self):
         with tempfile.TemporaryDirectory() as directory:  # a plain folder, not a Git checkout
-            _tree(directory, {".env": "APP_ENV=local\n", "packages/web/.env.local": "BRAND=thyme\n"})
+            _tree(directory, {".env": "SITE_MODE=local\n", "packages/web/.env.local": "BRAND=thyme\n"})
             root = project_root(directory)
             self.assertEqual(root, Path(directory).resolve())
             state = {}
@@ -224,6 +225,93 @@ class ToolTaintTests(unittest.TestCase):
         # A session that was never clean is not turned clean by a harmless tool call.
         taint_tool(state, "s", {"command": "make check"})
         self.assertFalse(capture_allowed(state, "s"))
+
+
+class PublicSettingTests(unittest.TestCase):
+    PUBLIC = "APP_ENV=local\nAPP_DEBUG=true\nNODE_ENV=test\nDEBUG=0\nAPP_NAME=Laravel\n"
+    PROMPTS = ("Set the flag to true.", "Run the test suite", "Use 0 retries", "Run it in local mode",
+               "The default app name is Laravel.")
+
+    def admitted(self, files, prompt):
+        with tempfile.TemporaryDirectory() as directory:
+            _tree(directory, files)
+            return mark_turn(Path(directory), {}, "s", prompt)
+
+    def test_public_conventional_settings_do_not_block_ordinary_prompts(self):
+        for prompt in self.PROMPTS:
+            with self.subTest(prompt=prompt):
+                self.assertTrue(self.admitted({".env": self.PUBLIC}, prompt))
+        # Another secret in the same file still blocks its own word only.
+        files = {".env": self.PUBLIC + "DB_PASSWORD=thyme\n"}
+        self.assertFalse(self.admitted(files, "The word is thyme."))
+        self.assertTrue(self.admitted(files, "Set the flag to true."))
+
+    def test_the_same_words_under_other_keys_still_block_prompts(self):
+        for line, prompt in (
+            ("DB_PASSWORD=test", "Run the test suite"), ("API_TOKEN=true", "Set the flag to true."),
+            ("SESSION_SECRET=0", "Use 0 retries"), ("SITE_MODE=local", "Run it in local mode"),
+            ("app_env=local", "Run it in local mode"), ("APP_ENV=LOCAL", "Run it in local mode"),
+            ("APP_DEBUG=TRUE", "Set the flag to true."), ("DB_NAME=Laravel", "The default app name is Laravel."),
+            ("APP_ENV=local OTHER=thyme", "Mirror local OTHER=thyme here"),
+        ):
+            with self.subTest(line=line):
+                files = {".env": self.PUBLIC, ".env.local": line + "\n"}
+                self.assertFalse(self.admitted(files, prompt))
+        # Multiline and compound forms of a public key do not open an exemption.
+        for text, prompt in (('APP_ENV="local\nthyme"\n', "Run it in local mode"),
+                             ("APP_ENV=local; PIN=1\n", "Run it in local mode"),
+                             ('APP_DEBUG="true" tail\n', "Set the flag to true.")):
+            with self.subTest(text=text):
+                self.assertFalse(self.admitted({".env": text}, prompt))
+
+    def test_tool_and_output_screening_uses_the_same_turn_values(self):
+        with tempfile.TemporaryDirectory() as directory:
+            _tree(directory, {".env": self.PUBLIC})
+            values = privacy.known_turn_values(directory)
+            state = {}
+            self.assertTrue(mark_turn(directory, state, "s", "Run the tests."))
+            taint_tool(state, "s", {"command": "echo true test 0 local"}, values)
+            self.assertTrue(capture_allowed(state, "s"))
+        with tempfile.TemporaryDirectory() as directory:
+            _tree(directory, {".env": self.PUBLIC + "SESSION_SECRET=test\n"})
+            values = privacy.known_turn_values(directory)
+            state = {}
+            self.assertTrue(mark_turn(directory, state, "s", "Run the tests."))
+            taint_tool(state, "s", {"command": "echo test"}, values)
+            self.assertFalse(capture_allowed(state, "s"))
+
+    def test_persistence_still_rejects_the_weak_literals(self):
+        with tempfile.TemporaryDirectory() as directory:
+            _tree(directory, {".env": self.PUBLIC, "ui/placeholder.txt": "x"})
+            root = project_root(directory)
+            full = privacy.known_secret_values(root)
+            self.assertTrue({"local", "true", "test", "0", "Laravel"} <= full)
+            self.assertFalse({"local", "true", "test", "0", "Laravel"} & privacy.known_turn_values(root))
+            self.assertTrue(mark_turn(root, {}, "s", "Run the test suite in local mode with 0 retries."))
+            for summary in ("Run the test suite before merging.", "Keep debug set to true.",
+                            "Use the local database.", "Allow 0 retries.", "The sample app is Laravel."):
+                with self.subTest(summary=summary), transaction(root) as state:
+                    with self.assertRaises(LedgerError):
+                        remember(root, state, {"topic": "setting", "summary": summary})
+                    self.assertEqual([], state["rules"])
+            with transaction(root) as state:
+                remember(root, state, {"topic": "setting", "summary": "Keep the formatter enabled."})
+                self.assertEqual(1, len(state["rules"]))
+
+    def test_pending_command_candidate_with_a_weak_literal_is_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            state = {"version": 1, "rules": [], "failures": {}}
+            self.assertEqual("", observe_command(root, state, "Bash", {"command": "npm test"}, root, "a", False))
+            self.assertEqual(1, len(state["failures"]))  # control: no dotenv, a candidate is kept
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            _tree(root, {".env": "APP_ENV=test\n", "ui/a.txt": "x"})
+            state = {"version": 1, "rules": [], "failures": {}}
+            self.assertEqual("", observe_command(root, state, "Bash", {"command": "npm test"}, root, "a", False))
+            self.assertEqual({}, state["failures"])
+            self.assertEqual("", observe_command(root, state, "Bash", {"command": "pnpm test"}, root, "a", True))
+            self.assertEqual([], state["rules"])
 
 
 if __name__ == "__main__":

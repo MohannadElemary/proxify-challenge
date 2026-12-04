@@ -1,5 +1,6 @@
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -7,7 +8,8 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import privacy
-from privacy import contains_known_secret, known_secret_values, safe_command, safe_path, safe_text, sensitive_input
+from privacy import (contains_known_secret, known_secret_values, known_turn_values, safe_command, safe_path,
+                     safe_text, sensitive_input)
 
 
 class ObservationTests(unittest.TestCase):
@@ -54,7 +56,7 @@ class ObservationTests(unittest.TestCase):
                       "modules/subscriptions/Pages/Invoices", "database/migrations/2026_10_01_create_jobs"]:
             self.assertTrue(safe_path(value), value)
         for value in ["", "/tmp/a", "../index", "src/../index", "./bin", "x//y", "x/",
-                      "src/**", "src/[ab]", "src/a?", "src\\ab", ".git/config", ".claude/settings.json",
+                      "src/**", "src/[a-z]", "src/a?", "src\\ab", ".git/config", ".claude/settings.json",
                       "deploy/.env.dev", ".ssh/id_ed25519", "ops/secrets.yaml", "certs/app.pem",
                       "~/a", "a\nb", "src/`whoami`", None]:
             self.assertFalse(safe_path(value), value)
@@ -456,6 +458,276 @@ class AuthorizationProseTests(unittest.TestCase):
                         self.assertTrue(sensitive_input(text, {literal}))
         self.assertTrue(sensitive_input(self.PROSE[0], {"training plan"}))
         self.assertFalse(sensitive_input(self.PROSE[0], {"unrelated-literal"}))
+
+
+class RoutePathTests(unittest.TestCase):
+    ACCEPTED = (
+        "src/routes/+page.svelte", "src/routes/(app)/dashboard/+layout.server.ts",
+        "src/routes/blog/[slug]/+page.svelte", "src/routes/users/[id]/edit/+page.ts",
+        "src/app/(marketing)/page.tsx", "libs/@acme/ui/src/index.ts", "@scope/packages",
+        "src/routes/[ab]/+page.svelte", "app/@modal/default.tsx", "src/routes/[user_id]/+server.ts",
+    )
+    REJECTED = (
+        # Glob syntax, ranges, negation and ambiguous partial names.
+        "src/*", "src/**", "src/a?", "src/[a-z]", "src/[!a]", "src/[^a]", "src/[0-9]", "src/[]",
+        "src/file[ab].txt", "src/[id].tsx", "src/[ab", "src/ab]", "src/[[id]]", "src/[...slug]",
+        "src/[id=integer]", "src/(a", "src/()", "src/(a b)", "src/[a b]", "src/+", "src/+.hidden",
+        "src/@", "src/@a.b", "src/a@b.com", "src/{a,b}", "src/$(id)", "src/${id}", "src/[id]/`x`",
+        # Escape, absolute and malformed forms.
+        "/src/[id]", "../[id]", "src/[id]/..", "[id]/../x", "src/(app)/../x", "src/(..)", "~/[id]",
+        "src\\[id]", "src/[id]\n", "src/[id]\x00", "src/[id] ", "src/ [id]", "src//[id]", "src/[id]/",
+        "src/+page.svelte‮", "src/［id］", "x" * 221,
+        # Protected and sensitive names stay protected under the new forms.
+        "src/[token]", "src/(secrets)/x", "src/@credentials/x", "src/+password.ts", "src/+secrets.json",
+        "src/(app)/.env", "src/[id]/.env.local", "src/[id]/id_rsa", ".git/[id]", "src/[id]/.claude/x",
+        "src/(app)/certs/server.pem", "src/@scope/.ssh/config", "(app)/[private_key]",
+    )
+
+    def test_literal_route_components(self):
+        for value in self.ACCEPTED:
+            with self.subTest(value=value):
+                self.assertTrue(safe_path(value))
+        for value in self.REJECTED:
+            with self.subTest(value=value):
+                self.assertFalse(safe_path(value))
+
+    def test_non_string_values_are_rejected(self):
+        for value in (None, 7, b"src", ["src"], ()):
+            self.assertFalse(safe_path(value))
+
+    def test_anchor_capture_reads_the_real_literal_path_only(self):
+        from project import capture_anchor
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            page = root / "src/routes/(app)/[id]/+page.svelte"
+            page.parent.mkdir(parents=True)
+            page.write_text("<h1>x</h1>\n")
+            (root / "src/a").write_text("x")
+            (root / "src/[ab]").write_text("y")
+            anchor = capture_anchor(root, "src/routes/(app)/[id]/+page.svelte")
+            self.assertEqual(("file", True), (anchor["type"], anchor["existed"]))
+            self.assertEqual("directory", capture_anchor(root, "src/routes/(app)/[id]")["type"])
+            self.assertFalse(capture_anchor(root, "src/routes/(app)/[other]")["existed"])
+            # Literal matching: only "src/a" is tracked, so "[ab]" must not inherit it.
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            subprocess.run(["git", "add", "src/a"], cwd=root, check=True)
+            self.assertTrue(capture_anchor(root, "src/a").get("tracked"))
+            self.assertNotIn("tracked", capture_anchor(root, "src/[ab]"))
+            for value in ("src/[a-z]", "src/*", "../outside", "src/routes/(app)/.env"):
+                with self.assertRaises(ValueError):
+                    capture_anchor(root, value)
+
+    def test_symlink_out_of_the_project_is_still_contained(self):
+        from project import capture_anchor
+        with tempfile.TemporaryDirectory() as directory, tempfile.TemporaryDirectory() as outside:
+            root = Path(directory)
+            (root / "src").mkdir()
+            (root / "src/[id]").symlink_to(outside, target_is_directory=True)
+            (Path(outside) / "x.txt").write_text("x")
+            with self.assertRaises(ValueError):
+                capture_anchor(root, "src/[id]/x.txt")
+
+
+class CommandFingerprintTests(unittest.TestCase):
+    NEW = ("uv run pytest", "npx vitest run", "go test ./...", "npm", "pnpm", "yarn", "bun",
+           "php artisan migrate", "python manage.py migrate", "python3 manage.py migrate",
+           "rails db:migrate")
+
+    def test_new_fixed_fingerprints(self):
+        for value in self.NEW:
+            with self.subTest(value=value):
+                self.assertEqual(value, safe_command(value))
+                self.assertEqual(value, safe_command("  " + value.replace(" ", "   ") + " "))
+
+    def test_operands_flags_and_compounds_are_not_admitted(self):
+        suffixes = (" --coverage", " -x", " tests/test_private.py", " -k private", " USER=x", " --force",
+                    " && true", "; true", " | tee x", " > out", " $(id)", " `id`", " *", "\n")
+        for value in self.NEW:
+            for suffix in suffixes:
+                with self.subTest(value=value, suffix=suffix):
+                    self.assertEqual("", safe_command(value + suffix))
+        for value in ("uv run", "uv pytest", "uv run pytest tests", "uv run python",
+                      "npx vitest watch", "npx vitest run src", "npx jest run", "go test ./cmd/...",
+                      "go test ./... -v", "go run ./...", "go build ./...", "npm install", "npm publish",
+                      "pnpm install", "yarn add left-pad", "bun install", "bun x", "npx",
+                      "php artisan", "php artisan migrate:fresh", "php artisan migrate --seed",
+                      "php artisan db:wipe", "python manage.py", "python manage.py runserver",
+                      "python manage.py migrate --fake", "python3 manage.py flush", "python2 manage.py migrate",
+                      "rails db:drop", "rails db:migrate:reset", "rails db:migrate VERSION=1", "rails",
+                      "NPM", "Npm", "rails db:Migrate"):
+            with self.subTest(value=value):
+                self.assertEqual("", safe_command(value))
+
+    def test_previous_fingerprints_are_unchanged(self):
+        for value in ("npm test", "npm run check", "pnpm test", "make check", "python -m pytest",
+                      "go test", "go vet", "php artisan test", "cargo check", "vendor/bin/pest"):
+            self.assertEqual(value, safe_command(value))
+        for value in ("npm run unknown", "make test USER=x", "pytest -k private", "git push", None, "", 7):
+            self.assertEqual("", safe_command(value))
+
+
+class TurnValueTests(unittest.TestCase):
+    PUBLIC = (
+        "APP_ENV=local\nAPP_DEBUG=true\nAPP_NAME=Laravel\n"
+        "NODE_ENV=production\nDEBUG=0\nexport APP_ENV=staging\n"
+        "APP_ENV=\"test\"\nNODE_ENV='development'\nAPP_DEBUG=false  \nDEBUG=1\r\n"
+    )
+
+    def both(self, files):
+        with tempfile.TemporaryDirectory() as directory:
+            _write_tree(directory, files)
+            return known_turn_values(directory), known_secret_values(directory)
+
+    def test_only_listed_public_settings_are_omitted_for_turns(self):
+        turn, full = self.both({".env": self.PUBLIC})
+        self.assertEqual(frozenset(), turn)
+        for word in ("local", "true", "Laravel", "production", "0", "staging", "test", "development",
+                     "false", "1"):
+            self.assertIn(word, full)
+        turn, full = self.both({".env": "SITE_NAME=Acme\nAPP_ENV=local\n", "app/.env.example": "APP_DEBUG=true\n"})
+        self.assertEqual({"Acme"}, turn)
+        self.assertEqual({"Acme", "local", "true"}, full)
+        for key in ("FILESYSTEM_DISK", "FILESYSTEM_DRIVER"):
+            turn, full = self.both({".env": f"{key}=local\n"})
+            self.assertEqual((frozenset(), {"local"}), (turn, full))
+        # Only the literal "local" qualifies for these keys.
+        for line, word in (("FILESYSTEM_DISK=s3", "s3"), ("FILESYSTEM_DISK=public", "public"),
+                           ("FILESYSTEM_DRIVER=test", "test"), ("FILESYSTEM_DISK=Local", "Local"),
+                           ("filesystem_disk=local", "local"), ("FILESYSTEM_DISK_X=local", "local"),
+                           ("FILESYSTEM_DISK=local # x", "local")):
+            turn, full = self.both({".env": line + "\n"})
+            self.assertIn(word, turn)
+            self.assertIn(word, full)
+        # A private or unknown duplicate equal to "local" still taints.
+        for other in ("DB_PASSWORD=local", "SITE_MODE=local"):
+            turn, _ = self.both({".env": "FILESYSTEM_DISK=local\nFILESYSTEM_DRIVER=local\n", ".env.local": other + "\n"})
+            self.assertEqual({"local"}, turn)
+
+    def test_neutral_unknown_and_secret_keys_keep_common_values(self):
+        for line, word in (
+            ("DB_PASSWORD=test", "test"), ("API_TOKEN=true", "true"), ("SESSION_SECRET=0", "0"),
+            ("PIN=1", "1"), ("APP_KEY=local", "local"), ("WIDGET_MODE=local", "local"),
+            ("FEATURE_FLAG=false", "false"), ("SITE_MODE=production", "production"),
+            ("APP_ENVIRONMENT=test", "test"), ("DEBUG_PASSWORD=true", "true"), ("APP_SECRET=Laravel", "Laravel"),
+            ("DB_NAME=Laravel", "Laravel"), ("APP_TITLE=Laravel", "Laravel"),
+            # Key case, value case and spelling are all exact.
+            ("app_env=local", "local"), ("App_Env=local", "local"), ("node_env=test", "test"),
+            ("debug=true", "true"), ("APP_ENV=LOCAL", "LOCAL"), ("APP_ENV=Local", "Local"),
+            ("APP_DEBUG=TRUE", "TRUE"), ("DEBUG=True", "True"), ("APP_NAME=laravel", "laravel"),
+            ("APP_NAME=LARAVEL", "LARAVEL"), ("APP_ENV=prod", "prod"), ("APP_ENV=dev", "dev"),
+            ("APP_DEBUG=yes", "yes"), ("APP_DEBUG=2", "2"), ("DEBUG=on", "on"), ("APP_NAME=Acme", "Acme"),
+            ("APP_ENV=hunter2", "hunter2"), ("NODE_ENV=local-secret", "local-secret"),
+        ):
+            with self.subTest(line=line):
+                turn, full = self.both({".env": line + "\n"})
+                self.assertIn(word, turn)
+                self.assertIn(word, full)
+
+    def test_private_literal_wins_across_duplicates_and_files(self):
+        for files, word in (
+            ({".env": "APP_ENV=local\nDB_PASSWORD=local\n"}, "local"),
+            ({".env": "DB_PASSWORD=local\nAPP_ENV=local\n"}, "local"),
+            ({".env": "APP_ENV=local\n", ".env.local": "OTHER=local\n"}, "local"),
+            ({".env": "APP_ENV=local\n", "packages/web/.env.test": "export TOKEN='local'\n"}, "local"),
+            ({".env": "APP_ENV=test\nNODE_ENV=test\n", "svc/.env.example": "SHARED_SECRET=test\n"}, "test"),
+        ):
+            with self.subTest(files=files):
+                turn, _ = self.both(files)
+                self.assertIn(word, turn)
+
+    def test_compound_or_unsupported_assignments_are_not_skipped(self):
+        for text, word in (
+            ("APP_ENV=local OTHER=thyme", "local OTHER=thyme"),
+            ("APP_ENV=local; SECRET=thyme", "thyme"),
+            ("APP_ENV=local;", "local"),
+            ("APP_ENV=local # thyme", "local"),
+            ("APP_ENV=local#thyme", "local#thyme"),
+            ("APP_ENV=local,thyme", "local,thyme"),
+            ("APP_ENV=local thyme", "local thyme"),
+            ("APP_ENV=${OTHER:-local}", "local"),
+            ("APP_ENV=$(echo local)", "$(echo local)"),
+            ("APP_ENV=`local`", "local"),
+            ("APP_ENV = local", "local"),
+            ("APP_ENV: local", "local"),
+            ("APP_ENV==local", "=local"),
+            ("export  APP_ENV=local", "local"),
+            ("declare -x APP_ENV=local", "local"),
+            ("set APP_ENV=local", "local"),
+            ('"APP_ENV"=local', "local"),
+            ("'APP_ENV'='local'", "local"),
+            ("OTHER=1 APP_ENV=local", "local"),
+            ('APP_ENV="local" trailing', "trailing"),
+            ('APP_ENV="local" "second"', "second"),
+            ("APP_ENV='local''second'", "second"),
+            ("APP_DEBUG=true APP_ENV=test", "true APP_ENV=test"),
+            (" \tAPP_ENV=local", "local"),
+        ):
+            with self.subTest(text=text):
+                turn, _ = self.both({".env": text + "\n"})
+                self.assertIn(word, turn)
+        with self.assertRaises(ValueError):  # a mismatched quote is unterminated, as before
+            self.both({".env": "APP_ENV=\"local'\n"})
+
+    def test_multiline_quote_state_is_preserved(self):
+        turn, _ = self.both({".env": 'NOTE="first\nAPP_ENV=local\nlast"\nAPP_ENV=local\nAPP_DEBUG=true\n'})
+        self.assertEqual({"first", "APP_ENV=local", "last", "first\nAPP_ENV=local\nlast"}, turn)
+        turn, _ = self.both({".env": 'APP_ENV="local\nthyme"\nAPP_DEBUG=1\n'})
+        self.assertEqual({"local", "thyme", "local\nthyme"}, turn)
+        turn, _ = self.both({".env": "APP_NAME='Laravel\nAPP_ENV=test'\nDEBUG=0\n"})
+        self.assertIn("Laravel", turn)
+        self.assertIn("APP_ENV=test", turn)
+        self.assertNotIn("0", turn)
+
+    def test_scan_bounds_and_errors_match_the_exhaustive_scan(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            _write_tree(root, {"a/b/c/.env": "APP_ENV=local\nX=one\n", "a/d/e.txt": "text"})
+            self.assertEqual({"one"}, known_turn_values(root))
+            for name, limit in (("_ENTRY_LIMIT", 3), ("_DIR_LIMIT", 2), ("_SCAN_SECONDS", -1)):
+                with self.subTest(limit=name), mock.patch.object(privacy, name, limit):
+                    with self.assertRaises(ValueError):
+                        known_turn_values(root)
+            with self.assertRaises(ValueError):
+                known_turn_values(root / "absent")
+            (root / ".env").write_bytes(b"A=\xff\n")
+            with self.assertRaises(ValueError):
+                known_turn_values(root)
+            (root / ".env").unlink()
+            (root / ".env").symlink_to(root / "missing")
+            with self.assertRaises(ValueError):
+                known_turn_values(root)
+            (root / ".env").unlink()
+            os.mkfifo(root / ".env")
+            with self.assertRaises(ValueError):
+                known_turn_values(root)
+            (root / ".env").unlink()
+            (root / ".env").write_bytes(b"x" * (256 * 1024 + 1))
+            with self.assertRaises(ValueError):
+                known_turn_values(root)
+        with tempfile.TemporaryDirectory() as directory:
+            _write_tree(directory, {"pkg/.env": "\n".join(f"K{n}=value{n}" for n in range(4200))})
+            with self.assertRaises(ValueError):
+                known_turn_values(directory)
+
+    def test_values_are_ordinary_data_and_never_evaluated(self):
+        with tempfile.TemporaryDirectory() as directory:
+            marker = Path(directory) / "created-by-shell"
+            (Path(directory) / ".env").write_text(f"APP_ENV=local\nTOKEN=$(touch {marker})\n")
+            self.assertEqual({f"$(touch {marker})"}, known_turn_values(directory))
+            self.assertFalse(marker.exists())
+
+    def test_ordinary_prompts_and_outputs_with_common_words(self):
+        public, full = self.both({".env": self.PUBLIC})
+        private, _ = self.both({".env": "APP_KEY=true\nDB_PASSWORD=test\nSESSION_SECRET=0\nSITE_MODE=local\n"})
+        for text in ("Set the flag to true.", "The test suite uses 0 retries", "Run in local mode",
+                     "Output: test passed, 0 failures, true", "NODE_ENV is production here"):
+            with self.subTest(text=text):
+                self.assertFalse(sensitive_input(text, public))
+        for text in ("Set the flag to true.", "The test suite uses 0 retries", "Run in local mode"):
+            with self.subTest(text=text):
+                self.assertTrue(sensitive_input(text, private))
+        # The exhaustive set is unchanged and still blocks the same words.
+        self.assertTrue(sensitive_input("Set the flag to true.", full))
 
 
 if __name__ == "__main__":

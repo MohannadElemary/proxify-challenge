@@ -3,7 +3,7 @@
 import hashlib
 import re
 
-from privacy import known_secret_values, sensitive_input
+from privacy import known_turn_values, sensitive_input
 
 
 _CLEAN = "clean_turns"
@@ -36,7 +36,7 @@ def mark_turn(root, state, session_id, prompt):
     allowed = False
     if isinstance(prompt, str) and prompt.strip():
         try:
-            allowed = not sensitive_input(prompt, known_secret_values(root))
+            allowed = not sensitive_input(prompt, known_turn_values(root))
         except ValueError:
             pass  # A dotenv source could not be checked.
     _update(state, key, allowed)

@@ -126,18 +126,35 @@ def safe_text(value, limit=240):
                 or _opaque(text))
 
 
+# One literal path component. Routed projects name files "+page.svelte",
+# folders "(group)", "[id]" and "@scope". Nothing here is expanded as a glob: a
+# bracket holds exactly one identifier (so "[a-z]", "[!x]" and "file[ab]" fail),
+# and each decorated form is the whole component.
+_PLAIN_PART = re.compile(r"[.a-zA-Z0-9_-][.a-zA-Z0-9_ -]*")
+_ROUTE_PART = re.compile(
+    r"\+(?P<plus>[a-zA-Z0-9][.a-zA-Z0-9_-]*)|\((?P<group>[a-zA-Z][a-zA-Z0-9_-]*)\)|"
+    r"\[(?P<param>[a-zA-Z_][a-zA-Z0-9_]*)\]|@(?P<scope>[a-zA-Z0-9][a-zA-Z0-9_-]*)"
+)
+
+
 def safe_path(value):
     """Accept canonical relative source paths. Never expand paths or wildcards."""
     if value == ".":
         return True
-    if not safe_text(value, limit=220):
+    if not isinstance(value, str) or len(value) > 220:
         return False
+    names = []
     for part in value.split("/"):
-        if (part.casefold() in (".", "..", ".git", ".claude", ".accord") or
-                not re.fullmatch(r"[.a-zA-Z0-9_-][.a-zA-Z0-9_ -]*", part) or
-                part.strip() != part):
+        route = _ROUTE_PART.fullmatch(part)
+        if route:
+            # Judge the name itself; the decoration is not a credential or location.
+            part = next(group for group in route.groups() if group)
+        elif not _PLAIN_PART.fullmatch(part) or part.strip() != part:
             return False
-    return True
+        if part.casefold() in (".", "..", ".git", ".claude", ".accord"):
+            return False
+        names.append(part)
+    return safe_text("/".join(names), limit=220)
 
 
 _SCRIPTS = {
@@ -153,6 +170,11 @@ _STANDALONE = {
     "bundle exec rspec", "cargo test", "cargo check", "cargo fmt", "cargo clippy",
     "go test", "go vet", "dotnet test", "mvn test", "gradle test", "./gradlew test",
     "vendor/bin/phpunit", "./vendor/bin/phpunit", "vendor/bin/pest", "./vendor/bin/pest",
+    # Fixed fingerprints only. Operands, flags and compounds are not part of any entry,
+    # and no entry is ever executed here.
+    "uv run pytest", "npx vitest run", "go test ./...", "npm", "pnpm", "yarn", "bun",
+    "php artisan migrate", "python manage.py migrate", "python3 manage.py migrate",
+    "rails db:migrate",
 }
 
 
@@ -203,11 +225,37 @@ def _loose_values(text):
     return found
 
 
-def _dotenv_values(data):
-    """Read dotenv assignments as data. Never evaluate expansion or shell syntax."""
+# Turn admission alone may overlook these public, conventional settings. Only a
+# whole line of exactly "KEY=value" (optionally quoted on one line) in a listed
+# key and listed value qualifies. Keys are case-sensitive and the table is fixed.
+_ENVIRONMENTS = frozenset({"local", "test", "development", "production", "staging"})
+_SWITCHES = frozenset({"true", "false", "0", "1"})
+_PUBLIC_SETTINGS = {
+    "APP_ENV": _ENVIRONMENTS, "NODE_ENV": _ENVIRONMENTS,
+    "APP_DEBUG": _SWITCHES, "DEBUG": _SWITCHES,
+    "APP_NAME": frozenset({"Laravel"}),
+    "FILESYSTEM_DISK": frozenset({"local"}), "FILESYSTEM_DRIVER": frozenset({"local"}),
+}
+_PUBLIC_ASSIGNMENT = re.compile(r"(?:export )?([A-Z][A-Z_]*)=(['\"]?)([A-Za-z0-9]+)\2[ \t]*")
+
+
+def _public_setting(line):
+    match = _PUBLIC_ASSIGNMENT.fullmatch(line)
+    return bool(match) and match.group(3) in _PUBLIC_SETTINGS.get(match.group(1), ())
+
+
+def _dotenv_values(data, public_ok=False):
+    """Read dotenv assignments as data. Never evaluate expansion or shell syntax.
+
+    With public_ok, a complete public setting line is skipped. Every other line,
+    including all continuation lines of a quoted value, is read as usual, so a
+    private literal elsewhere still counts.
+    """
     values = set()
     lines = iter(data.splitlines())
     for line in lines:
+        if public_ok and _public_setting(line):
+            continue
         match = _DOTENV_KEY.match(line)
         if not match:
             # An unsupported form (declare, set, a stray prefix) must not hide its value.
@@ -304,17 +352,33 @@ def _dotenv_payloads(root):
         os.close(directory)
 
 
-def known_secret_values(root):
-    """Read local source-tree dotenv literals for this event; raise on incomplete inspection."""
+def _scan_values(root, public_ok):
     values = set()
     try:
         for data in _dotenv_payloads(root):
-            values.update(_dotenv_values(data.decode("utf-8-sig")))
+            values.update(_dotenv_values(data.decode("utf-8-sig"), public_ok))
             if len(values) > 4096:
                 raise ValueError("dotenv inspection limit reached")
     except (OSError, UnicodeError) as exc:
         raise ValueError("dotenv sources could not be checked") from exc
     return frozenset(values)
+
+
+def known_secret_values(root):
+    """Read local source-tree dotenv literals for this event; raise on incomplete inspection.
+
+    Exhaustive. Persistence and derived-action validation use this set.
+    """
+    return _scan_values(root, False)
+
+
+def known_turn_values(root):
+    """The same scan for transient prompt, tool and output screening only.
+
+    Omits public conventional settings (see _PUBLIC_SETTINGS) whose every
+    occurrence is such a plain line. Never use this to validate stored text.
+    """
+    return _scan_values(root, True)
 
 
 def contains_known_secret(text, values):

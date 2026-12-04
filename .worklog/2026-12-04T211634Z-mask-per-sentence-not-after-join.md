@@ -22,7 +22,7 @@ I ran `test_privacy.py` (26 tests, OK) and `test_turns.py` (9 tests, OK). The ex
 
 - solution/scripts/privacy.py
 - solution/tests/test_privacy.py
-- .worklog/2026-12-04T211634Z-mask-per-sentence-not-after-join.md
+- this work log entry
 
 ## Where it stands
 

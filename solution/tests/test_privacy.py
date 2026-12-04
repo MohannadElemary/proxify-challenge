@@ -466,11 +466,15 @@ class RoutePathTests(unittest.TestCase):
         "src/routes/blog/[slug]/+page.svelte", "src/routes/users/[id]/edit/+page.ts",
         "src/app/(marketing)/page.tsx", "libs/@acme/ui/src/index.ts", "@scope/packages",
         "src/routes/[ab]/+page.svelte", "app/@modal/default.tsx", "src/routes/[user_id]/+server.ts",
+        # Next.js Pages Router: files and directories, default script suffixes only.
+        "pages/[id].tsx", "pages/[id].js", "pages/[id].jsx", "pages/[id].ts", "pages/[...slug].tsx",
+        "pages/[[...slug]].tsx", "pages/blog/[...slug]/edit.ts", "pages/[[...slug]]/index.jsx",
+        "pages/[...slug]", "pages/[[...slug]]", "pages/[id]/[...rest].js",
     )
     REJECTED = (
         # Glob syntax, ranges, negation and ambiguous partial names.
         "src/*", "src/**", "src/a?", "src/[a-z]", "src/[!a]", "src/[^a]", "src/[0-9]", "src/[]",
-        "src/file[ab].txt", "src/[id].tsx", "src/[ab", "src/ab]", "src/[[id]]", "src/[...slug]",
+        "src/file[ab].txt", "src/[ab", "src/ab]", "src/[[id]]",
         "src/[id=integer]", "src/(a", "src/()", "src/(a b)", "src/[a b]", "src/+", "src/+.hidden",
         "src/@", "src/@a.b", "src/a@b.com", "src/{a,b}", "src/$(id)", "src/${id}", "src/[id]/`x`",
         # Escape, absolute and malformed forms.
@@ -480,6 +484,14 @@ class RoutePathTests(unittest.TestCase):
         # Protected and sensitive names stay protected under the new forms.
         "src/[token]", "src/(secrets)/x", "src/@credentials/x", "src/+password.ts", "src/+secrets.json",
         "src/(app)/.env", "src/[id]/.env.local", "src/[id]/id_rsa", ".git/[id]", "src/[id]/.claude/x",
+        "pages/[password].tsx", "pages/[...secret].tsx", "pages/[[...token]].ts", "pages/[id].env",
+        "pages/[id].tsx.env", "pages/[id].tsx/..", "pages/[id].d.ts", "pages/[id].mjs", "pages/[id].TSX",
+        "pages/[id].tsx ", "pages/[id].tsx\n", "pages/[id]..tsx", "pages/[id]./x", "pages/[...].tsx",
+        "pages/[[...]].tsx", "pages/[[.slug]].tsx", "pages/[[..slug]].tsx", "pages/[...a-z].tsx",
+        "pages/[...!a].tsx", "pages/[...a b].tsx", "pages/[[...a]].tsx]", "pages/[[[...a]]].tsx",
+        "pages/[[...a].tsx", "pages/[...a]].tsx", "pages/[...slug]x.tsx", "pages/x[id].tsx",
+        "pages/[a-z].tsx", "pages/[!a].tsx", "pages/[^a].tsx", "pages/[ab]c.tsx", "../pages/[id].tsx",
+        "/pages/[id].tsx", "pages/../[id].tsx", "pages/[...slug].tsx/../../x",
         "src/(app)/certs/server.pem", "src/@scope/.ssh/config", "(app)/[private_key]",
     )
 
@@ -514,6 +526,33 @@ class RoutePathTests(unittest.TestCase):
             self.assertTrue(capture_anchor(root, "src/a").get("tracked"))
             self.assertNotIn("tracked", capture_anchor(root, "src/[ab]"))
             for value in ("src/[a-z]", "src/*", "../outside", "src/routes/(app)/.env"):
+                with self.assertRaises(ValueError):
+                    capture_anchor(root, value)
+
+    def test_next_pages_anchor_matches_only_the_literal_file(self):
+        from project import capture_anchor
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            names = ("[id].tsx", "[...slug].tsx", "[[...slug]].tsx")
+            for name in (*names, "i.tsx", "d.tsx", "a.tsx", "x.tsx"):
+                (root / "pages").mkdir(exist_ok=True)
+                (root / "pages" / name).write_text("export default () => null\n")
+            (root / "pages/[...slug]").mkdir()
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            # Track only the decoys that a glob "[id].tsx" would match, plus one literal.
+            subprocess.run(["git", "add", "pages/i.tsx", "pages/d.tsx", "pages/[...slug].tsx"],
+                           cwd=root, check=True)
+            self.assertEqual({"path": "pages/[...slug].tsx", "existed": True, "type": "file", "tracked": True},
+                             capture_anchor(root, "pages/[...slug].tsx"))
+            # The literal exists but is untracked: neighbouring decoys must not lend it their state.
+            anchor = capture_anchor(root, "pages/[id].tsx")
+            self.assertEqual(("file", True), (anchor["type"], anchor["existed"]))
+            self.assertNotIn("tracked", anchor)
+            self.assertNotIn("tracked", capture_anchor(root, "pages/[[...slug]].tsx"))
+            self.assertEqual("directory", capture_anchor(root, "pages/[...slug]")["type"])
+            self.assertFalse(capture_anchor(root, "pages/[...other].tsx")["existed"])
+            for value in ("pages/[a-z].tsx", "pages/[!a].tsx", "pages/[id].env", "pages/[password].tsx",
+                          "pages/[id].tsx/../../x", "../pages/[id].tsx"):
                 with self.assertRaises(ValueError):
                     capture_anchor(root, value)
 

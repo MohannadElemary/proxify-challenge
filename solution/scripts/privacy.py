@@ -129,11 +129,15 @@ def safe_text(value, limit=240):
 # One literal path component. Routed projects name files "+page.svelte",
 # folders "(group)", "[id]" and "@scope". Nothing here is expanded as a glob: a
 # bracket holds exactly one identifier (so "[a-z]", "[!x]" and "file[ab]" fail),
-# and each decorated form is the whole component.
+# and each decorated form is the whole component. Next.js pages also name
+# "[id].tsx", "[...slug].tsx" and "[[...slug]].tsx": the same bracket forms, with
+# only a default script suffix (.js .jsx .ts .tsx) after the closing bracket.
 _PLAIN_PART = re.compile(r"[.a-zA-Z0-9_-][.a-zA-Z0-9_ -]*")
 _ROUTE_PART = re.compile(
     r"\+(?P<plus>[a-zA-Z0-9][.a-zA-Z0-9_-]*)|\((?P<group>[a-zA-Z][a-zA-Z0-9_-]*)\)|"
-    r"\[(?P<param>[a-zA-Z_][a-zA-Z0-9_]*)\]|@(?P<scope>[a-zA-Z0-9][a-zA-Z0-9_-]*)"
+    r"@(?P<scope>[a-zA-Z0-9][a-zA-Z0-9_-]*)|"
+    r"(?:\[(?P<param>[a-zA-Z_][a-zA-Z0-9_]*)\]|\[\.\.\.(?P<rest>[a-zA-Z_][a-zA-Z0-9_]*)\]|"
+    r"\[\[\.\.\.(?P<optional>[a-zA-Z_][a-zA-Z0-9_]*)\]\])(?P<suffix>\.(?:jsx?|tsx?))?"
 )
 
 
@@ -148,7 +152,9 @@ def safe_path(value):
         route = _ROUTE_PART.fullmatch(part)
         if route:
             # Judge the name itself; the decoration is not a credential or location.
-            part = next(group for group in route.groups() if group)
+            name = next(route[key] for key in ("plus", "group", "param", "rest", "optional", "scope")
+                        if route[key])
+            part = name + (route["suffix"] or "")
         elif not _PLAIN_PART.fullmatch(part) or part.strip() != part:
             return False
         if part.casefold() in (".", "..", ".git", ".claude", ".accord"):

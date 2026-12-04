@@ -1,8 +1,14 @@
 # Accord
 
-Accord gives Claude Code a memory for project decisions. Tell Claude, “Leave the spring card alone until print review approves it. The printer is working from that copy.” In a fresh session, opening the card brings back the decision, who made it, and why. Once you report approval, the hold ends.
+Accord gives Claude Code a memory for project decisions. In the demo, a packing lead asks Claude to hold the order heading and says why. A fresh session, asked about that heading, brings back the hold, who set it, and the reason. Repeated attempts to edit it draw warnings and then a denial. When approval arrives, the hold ends and the edit goes through.
 
-[Watch the 65-second Orchard demo](demo/accord.mp4). Two real Claude sessions agree and recall a print hold. The recording shows the saved record, replays edit attempts through the actual guard, releases the hold, and captures a working replacement for a failed test command.
+[Watch the 91-second demo](demo/accord.mp4). It is a terminal rendering of live tool events and answers from five real Claude Code sessions on an original, working Orchard order-fulfillment project. Waits for model responses were shortened. The sessions show:
+
+1. A packing lead places a hold on the order heading.
+2. A fresh session recalls the hold and why.
+3. Actual warnings and a denied Edit preserve order 104's output.
+4. Approval arrives through a marker. The edit then succeeds and the packing slip changes.
+5. `make test` fails, then a working `./scripts/test` is found.
 
 ## Try it
 
@@ -44,15 +50,19 @@ python3 -B solution/scripts/inspect_memory.py --project ~/some-project --all
 
 ## Privacy and limits
 
-**The plugin initiates zero network or model calls.** Claude Code uses its usual model for the conversation. Accord processes hook events locally and stores short, validated fields. It never copies transcripts, raw prompts, command output, or error messages into memory.
+**The plugin initiates zero network or model calls.** Accord processes hook events locally and stores only short, validated fields. It never copies transcripts, raw prompts, command output, or error messages into memory. Prompts, tool inputs (Bash, Read, Edit, Write, MultiEdit, NotebookEdit, Grep, Glob) and tool results (Bash, Read, Grep, failed Bash errors) are screened in memory, and nothing is kept from them. Screening looks for two kinds of material. Known literals are the values in `.env` and `.env.*` files, found in the project root and nested folders without following symbolic links. They are matched as literal text, ignoring case, including in stored fields. Credential-shaped material elsewhere is caught by patterns: labelled secrets, provider key formats, assignments, URLs with credentials, and opaque strings. Prompts and inputs get the broader patterns. Results get a narrower set of provider-shaped keys, private keys and credentialed URLs. A hit closes capture for that turn and Accord's `remember` tool is denied. Stored fields are also rejected for sensitive filenames, private paths and email addresses.
 
-Before a write, Accord checks for credential patterns, sensitive filenames, private paths, email addresses, and literal values from root-level `.env` and `.env.*` files. It reads those literals in memory only. A sensitive prompt or tool input closes capture for the turn. An unlabelled secret absent from those files can evade heuristic detection.
+Detection is heuristic, not a guarantee of secrecy. An unlabelled secret that is absent from the dotenv files can pass the patterns. The dotenv scan is bounded by time, entry count, depth and size. If a bound is hit or a dotenv file cannot be read, capture fails closed: the turn stops learning and a pending failed command is dropped, while recall and guards keep running. The scan skips dependency, build and cache folders by name (such as `node_modules`, `vendor`, `build`, `dist`, `target`), so a `.env` inside one is never read. It does not consult `.gitignore`, so an ignored `.env` elsewhere is still read. Tool results beyond a character limit are not inspected and count as unsafe.
+
+## Limits
 
 Recall depends on the host choosing good task cues. Guards recognize the supported edit tools, common literal shell writes, and a fixed vocabulary of development commands. Arbitrary shell scripts and complex pipelines fall outside their scope. Merge expiry requires proof from local Git ancestry. Squash merges may need human confirmation.
 
 ## Verification
 
-With Claude Code 2.1.335, a control session answered “Unknown” about a release nickname. After one agreement, a fresh Accord session recalled both the name and the rationale. In separate live checks a fresh session selected the working test command, a third prohibited write left the file at its second value, and a repeated correction preserved the adjacent line in `CLAUDE.md`.
+The unit tests use only the standard library. Wire-level tests drive the real hook process and MCP server. Tests cover separate Git worktree storage and concurrent ledger writes.
+
+Live checks used Claude Code 2.1.335, in Git and non-Git projects. They covered an Arabic prompt where the host supplied the recall cues, and two worktrees of one repository. A control session answered “Unknown” about a release nickname. After one agreement, a fresh Accord session recalled both the name and the rationale. A third prohibited write left the file at its second value, and a repeated correction preserved the adjacent line in `CLAUDE.md`. The demo above shows the Orchard project in real sessions.
 
 ```bash
 python3 -B -m unittest discover -s solution/tests

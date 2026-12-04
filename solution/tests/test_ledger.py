@@ -220,5 +220,125 @@ class GitLedgerTests(unittest.TestCase):
         self.assertEqual(self.git("branch", "--list", "abandoned"), "")
 
 
+class FileConditionLiteralTests(unittest.TestCase):
+    ROUTE = "app/(shop)/orders/[id]/+page.svelte"
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name).resolve()
+        (self.root / "app/(shop)/orders/[id]").mkdir(parents=True)
+
+    def test_literal_route_scope_and_both_file_conditions(self):
+        route = self.root / self.ROUTE
+        route.touch()
+        with transaction(self.root) as state:
+            scoped = remember(self.root, state, decision("route-scope", summary="Keep the scope note.", scope=self.ROUTE, guard="edit"))
+            exists = remember(self.root, state, decision("route-exists", summary="Keep the exists note.", until_kind="file_exists",
+                                                         until_value=self.ROUTE))
+            missing = remember(self.root, state, decision("route-missing", summary="Keep the missing note.", until_kind="file_missing",
+                                                          until_value=self.ROUTE))
+            self.assertEqual(scoped["scope"], self.ROUTE)
+            self.assertEqual(exists["until"], {"kind": "file_exists", "value": self.ROUTE})
+            self.assertEqual(missing["until"]["value"], self.ROUTE)
+            refresh(self.root, state)
+            retired = {r["topic"]: bool(r.get("retired_at")) for r in state["rules"]}
+            self.assertEqual(retired, {"route-scope": False, "route-exists": True, "route-missing": False})
+            route.unlink()
+            refresh(self.root, state)
+            self.assertTrue(next(r for r in state["rules"] if r["topic"] == "route-missing").get("retired_at"))
+
+    def test_file_conditions_still_reject_unsafe_values(self):
+        for kind in ("file_exists", "file_missing"):
+            for value in ("../outside", "/etc/passwd", ".env", "a" * 121, "x/" + "a" * 118 + "y", 7):
+                with self.subTest(kind=kind, value=value), transaction(self.root) as state:
+                    with self.assertRaises((LedgerError, ValueError)):
+                        remember(self.root, state, decision(until_kind=kind, until_value=value))
+                    self.assertEqual(state["rules"], [])
+
+    def test_known_dotenv_literal_is_rejected_in_condition_path(self):
+        (self.root / ".env").write_text("TOKEN=zq81-literal-value-4471\n")
+        for kind in ("file_exists", "file_missing"):
+            with self.subTest(kind=kind), transaction(self.root) as state:
+                with self.assertRaises((LedgerError, ValueError)):
+                    remember(self.root, state, decision(until_kind=kind, until_value="zq81-literal-value-4471"))
+                self.assertEqual(state["rules"], [])
+
+    def test_symlink_escape_is_still_refused(self):
+        outside = tempfile.TemporaryDirectory()
+        self.addCleanup(outside.cleanup)
+        (self.root / "link").symlink_to(outside.name)
+        with transaction(self.root) as state:
+            with self.assertRaises((LedgerError, ValueError)):
+                remember(self.root, state, decision(until_kind="file_exists", until_value="link/x"))
+
+    def test_prose_conditions_keep_restricted_validation(self):
+        with transaction(self.root) as state:
+            with self.assertRaises((LedgerError, ValueError)):
+                remember(self.root, state, decision(until_kind="milestone", until_value=self.ROUTE))
+
+
+class LedgerBoundaryTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.base = Path(temp.name).resolve()
+        self.home = self.base / "home"
+        self.mine, self.sibling = self.home / "mine", self.home / "sibling"
+        self.mine.mkdir(parents=True)
+        self.sibling.mkdir()
+        env = {k: v for k, v in os.environ.items() if k != "CLAUDE_PROJECT_DIR" and not k.startswith("GIT_")}
+        env["HOME"] = str(self.home)
+        patcher = patch.dict(os.environ, env, clear=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def listing(self):
+        return sorted(str(path.relative_to(self.base)) for path in self.base.rglob("*"))
+
+    def test_ledgers_of_sibling_projects_are_isolated_and_home_stays_clean(self):
+        with patch.dict(os.environ, {"CLAUDE_PROJECT_DIR": str(self.mine)}):
+            mine = project.project_root(self.mine)
+            with transaction(mine) as state:
+                remember(mine, state, decision("mine-only", summary="Only the first project agreed to this."))
+            # A sibling that inherits the first project's launch directory must not share it.
+            other = project.project_root(self.sibling)
+        with transaction(other) as state:
+            self.assertEqual(state["rules"], [])
+        with transaction(mine) as state:
+            self.assertEqual([rule["topic"] for rule in state["rules"]], ["mine-only"])
+        self.assertEqual(sorted(path.name for path in self.home.iterdir()), ["mine", "sibling"])
+        self.assertTrue((self.mine / ".accord" / "memory.json").exists())
+
+    def test_transaction_refuses_home_root_and_ancestors_without_writing(self):
+        (self.home / ".accord").mkdir()
+        subprocess.run(["git", "-C", str(self.home), "init", "-q"], check=True, capture_output=True,
+                       env={k: v for k, v in os.environ.items() if not k.startswith("GIT_")})
+        before = self.listing()
+        for target in (self.home, self.base, Path("/")):
+            with self.subTest(target=target.name or "root"):
+                with self.assertRaises(LedgerError) as caught, transaction(target):
+                    self.fail("the body must not run")
+                self.assertNotIn(str(self.base), str(caught.exception))
+        self.assertEqual(self.listing(), before)
+
+    def test_hook_and_server_refuse_home_quietly(self):
+        scripts = Path(__file__).resolve().parents[1] / "scripts"
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "CLAUDE_"))}
+        before = self.listing()
+        event = json.dumps({"hook_event_name": "SessionStart", "session_id": "s", "cwd": str(self.home)})
+        result = subprocess.run([sys.executable, "-B", str(scripts / "hooks.py")], input=event.encode(),
+                                capture_output=True, timeout=60, env=env, cwd=str(self.base))
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, b"", b""))
+        env["CLAUDE_PROJECT_DIR"] = str(self.home)
+        request = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+            "name": "recall", "arguments": {"query": "anything"}}}).encode() + b"\n"
+        result = subprocess.run([sys.executable, "-B", str(scripts / "accord_mcp.py")], input=request,
+                                capture_output=True, timeout=60, env=env, cwd=str(self.base))
+        self.assertTrue(json.loads(result.stdout)["result"]["isError"])
+        self.assertNotIn(str(self.base), result.stdout.decode() + result.stderr.decode())
+        self.assertEqual(self.listing(), before)
+
+
 if __name__ == "__main__":
     unittest.main()

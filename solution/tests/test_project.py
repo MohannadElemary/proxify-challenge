@@ -15,6 +15,288 @@ from project import (
 )
 
 
+class HistoricalFilesTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.base = Path(temp.name).resolve()
+        self.root = self.base / "project"
+        self.root.mkdir()
+
+    def git(self, *args, root=None):
+        return subprocess.run(
+            ["git", "-C", str(root or self.root), "-c", "user.name=Demo", "-c",
+             "user.email=demo@example.invalid", "-c", "commit.gpgsign=false", *args],
+            stdin=subprocess.DEVNULL, capture_output=True, check=True, text=True,
+        ).stdout.strip()
+
+    def repo(self, files=("app.py",), root=None):
+        root = root or self.root
+        self.git("init", "-q", "-b", "main", root=root)
+        for name in files:
+            target = root / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text("x\n")
+        self.git("add", "-A", root=root)
+        self.git("commit", "-qm", "initial", root=root)
+
+    def commit(self, message="step"):
+        self.git("add", "-A")
+        self.git("commit", "-q", "--allow-empty", "-m", message)
+
+    def missing(self, *paths):
+        return project.missing_historical_files(self.root, list(paths))
+
+    def count_processes(self, call):
+        real, calls = subprocess.run, []
+
+        def spy(*args, **kwargs):
+            calls.append(args[0])
+            return real(*args, **kwargs)
+        with patch.object(project.subprocess, "run", side_effect=spy):
+            result = call()
+        return result, calls
+
+    def test_fixed_caps(self):
+        self.assertEqual((project._HISTORY_REFERENCES, project._HISTORY_COMMITS), (24, 12))
+
+    def test_removed_file_tracked_in_head_is_claimed_and_restore_clears_it(self):
+        self.repo(["old.py", "keep.py"])
+        (self.root / "old.py").unlink()
+        self.assertEqual(self.missing("old.py", "keep.py"), {"old.py"})
+        (self.root / "old.py").write_text("x\n")
+        self.assertEqual(self.missing("old.py", "keep.py"), set())
+
+    def test_staged_deletion_and_staged_or_committed_rename(self):
+        self.repo(["gone.py", "was.py", "moved.py"])
+        self.git("rm", "-q", "gone.py")
+        self.git("mv", "was.py", "now.py")
+        self.assertEqual(self.missing("gone.py", "was.py", "now.py"), {"gone.py", "was.py"})
+        self.commit()
+        self.git("mv", "moved.py", "elsewhere.py")
+        self.commit()
+        self.assertEqual(self.missing("gone.py", "was.py", "moved.py", "elsewhere.py"),
+                         {"gone.py", "was.py", "moved.py"})
+
+    def test_future_files_directories_and_existing_paths_are_never_claimed(self):
+        self.repo(["src/old/a.py", "src/live.py"])
+        (self.root / "docs").mkdir()
+        (self.root / "link").symlink_to("src/live.py")
+        (self.root / "dangling").symlink_to("nowhere")
+        (self.root / "src/old/a.py").unlink()
+        (self.root / "src/old").rmdir()
+        self.assertEqual(self.missing("src/old", "src", "docs", "src/live.py", "link", "dangling",
+                                      "future.py", "src/future/new.py", "src/old/b.py"), set())
+        self.assertEqual(self.missing("src/old/a.py"), {"src/old/a.py"})
+
+    def test_unsafe_private_and_malformed_references_make_no_claim(self):
+        self.repo(["old.py"])
+        (self.root / "old.py").unlink()
+        outside = self.base / "outside"
+        outside.mkdir()
+        (self.root / "escape").symlink_to(outside)
+        bad = ["../old.py", "/old.py", "old.py/", "./old.py", "a//b", ".git/config", ".accord/memory.json",
+               ".claude/x", "escape/old.py", "~/old.py", "old.py\n", " old.py", "*.py", ".", "", None, 7, b"old.py"]
+        self.assertEqual(project.missing_historical_files(self.root, bad), set())
+        for odd in (None, 5, "old.py", b"old.py", object(), [[]]):
+            self.assertEqual(project.missing_historical_files(self.root, odd), set())
+        self.assertEqual(project.missing_historical_files(None, ["old.py"]), set())
+
+    def test_path_through_symlinked_parent_is_not_claimed(self):
+        self.repo(["real/old.py"])
+        (self.root / "real/old.py").unlink()
+        (self.root / "alias").symlink_to("real")
+        self.assertEqual(self.missing("alias/old.py"), set())
+        self.assertEqual(self.missing("real/old.py"), {"real/old.py"})
+
+    def test_uncertain_filesystem_errors_make_no_claim(self):
+        self.repo(["old.py", "dir/inner.py"])
+        (self.root / "old.py").unlink()
+        with patch.object(project.os, "lstat", side_effect=PermissionError):
+            result, calls = self.count_processes(lambda: self.missing("old.py"))
+        self.assertEqual((result, calls), (set(), []))
+        # A file now standing where a directory was is not a clean absence.
+        (self.root / "dir/inner.py").unlink()
+        (self.root / "dir").rmdir()
+        (self.root / "dir").write_text("x\n")
+        self.assertEqual(self.missing("dir/inner.py"), set())
+
+    def test_non_git_folder_and_nested_folder_make_no_claim(self):
+        self.assertEqual(self.missing("old.py"), set())
+        self.repo(["sub/old.py"])
+        (self.root / "sub/old.py").unlink()
+        # A subdirectory is not a checkout root: its relative paths would be wrong.
+        self.assertEqual(project.missing_historical_files(self.root / "sub", ["old.py"]), set())
+        self.assertEqual(self.missing("sub/old.py"), {"sub/old.py"})
+
+    def test_unborn_history_uses_staged_files_only(self):
+        self.git("init", "-q", "-b", "main")
+        (self.root / "staged.py").write_text("x\n")
+        (self.root / "untracked.py").write_text("x\n")
+        self.git("add", "staged.py")
+        (self.root / "staged.py").unlink()
+        (self.root / "untracked.py").unlink()
+        self.assertEqual(self.missing("staged.py", "untracked.py", "future.py"), {"staged.py"})
+
+    def test_unborn_staged_gitlink_is_a_directory_not_a_file(self):
+        self.git("init", "-q", "-b", "main")
+        tree = self.git("mktree")
+        commit = self.git("commit-tree", tree, "-m", "x")
+        self.git("update-index", "--add", "--cacheinfo", "160000,%s,submodule" % commit)
+        (self.root / "staged.py").write_text("x\n")
+        self.git("add", "staged.py")
+        (self.root / "staged.py").unlink()
+        self.assertEqual(self.missing("submodule", "staged.py"), {"staged.py"})
+
+    def test_unborn_unmerged_or_unparseable_index_makes_no_claim(self):
+        self.git("init", "-q", "-b", "main")
+        (self.root / "staged.py").write_text("x\n")
+        self.git("add", "staged.py")
+        (self.root / "staged.py").unlink()
+        for output in (None, "", "garbage", "100644 abc 0\tstaged.py\0"):
+            with patch.object(project, "_git", side_effect=lambda cwd, *a, **k: (
+                    "" if a[0] == "rev-list" else self.root.as_posix() if a[0] == "rev-parse" else output)):
+                self.assertEqual(self.missing("staged.py"), set())
+        entry = "100644 %s %%d\tstaged.py" % ("0" * 40)
+        with patch.object(project, "_git", side_effect=lambda cwd, *a, **k: (
+                "" if a[0] == "rev-list" else self.root.as_posix() if a[0] == "rev-parse"
+                else "\0".join([entry % 0, entry % 2]))):
+            self.assertEqual(self.missing("staged.py"), set())
+
+    def test_path_with_spaces(self):
+        self.repo(["my docs/read me.md"])
+        (self.root / "my docs/read me.md").unlink()
+        self.assertEqual(self.missing("my docs/read me.md", "my docs/other.md"), {"my docs/read me.md"})
+
+    def test_process_count_is_constant_and_zero_without_candidates(self):
+        names = ["f%d.py" % i for i in range(20)]
+        self.repo(names)
+        for name in names:
+            (self.root / name).unlink()
+        result, few = self.count_processes(lambda: self.missing(names[0]))
+        self.assertEqual(result, {names[0]})
+        result, many = self.count_processes(lambda: self.missing(*names, "future.py", "src/"))
+        self.assertEqual(result, set(names))
+        self.assertEqual(len(few), 3)
+        self.assertEqual(len(many), 3)
+        (self.root / names[0]).write_text("x\n")
+        for refs in ([], [names[0]], ["../x", names[0], ".git/config", None]):
+            result, calls = self.count_processes(lambda: project.missing_historical_files(self.root, refs))
+            self.assertEqual((result, calls), (set(), []))
+
+    def test_cat_file_is_one_batched_call(self):
+        self.repo(["a.py", "b.py", "c.py"])
+        for name in ("a.py", "b.py", "c.py"):
+            (self.root / name).unlink()
+        real, seen = project._git, []
+
+        def spy(cwd, *args, **kwargs):
+            seen.append((args, kwargs.get("input_data")))
+            return real(cwd, *args, **kwargs)
+        with patch.object(project, "_git", side_effect=spy):
+            self.assertEqual(self.missing("a.py", "b.py", "c.py"), {"a.py", "b.py", "c.py"})
+        self.assertEqual([args[0] for args, _ in seen], ["rev-parse", "rev-list", "cat-file"])
+        self.assertEqual(seen[2][1].decode().count("\n"), 3)
+
+    def test_history_depth_is_bounded(self):
+        self.repo(["edge.py", "old.py"])
+        (self.root / "old.py").unlink()
+        self.commit("drop old")
+        for index in range(10):
+            self.commit("filler %d" % index)
+        # HEAD plus ten fillers plus "drop old" is 12 commits; the original one is the 13th.
+        (self.root / "edge.py").unlink()
+        self.commit("drop edge")
+        self.assertEqual(self.git("rev-list", "--count", "HEAD"), "13")
+        # edge.py was last present in the 2nd newest commit; old.py in the 13th, beyond the cap.
+        self.assertEqual(self.missing("edge.py", "old.py"), {"edge.py"})
+        self.commit("one more")
+        self.commit("and another")
+        self.assertEqual(self.missing("edge.py"), {"edge.py"})
+        for index in range(10):
+            self.commit("later %d" % index)
+        self.assertEqual(self.missing("edge.py", "old.py"), set())
+
+    def test_only_first_parent_history_is_searched(self):
+        self.repo(["base.py"])
+        self.git("checkout", "-q", "-b", "side")
+        (self.root / "side.py").write_text("x\n")
+        self.commit("side add")
+        (self.root / "side.py").unlink()
+        self.commit("side remove")
+        self.git("checkout", "-q", "main")
+        self.git("merge", "-q", "--no-ff", "-m", "merge", "side")
+        self.assertEqual(self.missing("side.py"), set())
+
+    def test_only_first_24_references_are_consumed(self):
+        self.repo(["late.py"])
+        (self.root / "late.py").unlink()
+        consumed = []
+
+        def endless():
+            while True:
+                consumed.append(1)
+                yield "future%d.py" % len(consumed) if len(consumed) < 24 else "late.py"
+        self.assertEqual(project.missing_historical_files(self.root, endless()), {"late.py"})
+        self.assertEqual(len(consumed), 24)
+        consumed.clear()
+
+        def too_late():
+            while True:
+                consumed.append(1)
+                yield "future.py" if len(consumed) <= 24 else "late.py"
+        self.assertEqual(project.missing_historical_files(self.root, too_late()), set())
+        self.assertEqual(len(consumed), 24)
+
+    def test_duplicates_are_collapsed(self):
+        self.repo(["old.py"])
+        (self.root / "old.py").unlink()
+        result, calls = self.count_processes(lambda: self.missing(*(["old.py"] * 24)))
+        self.assertEqual(result, {"old.py"})
+        self.assertEqual(len(calls), 3)
+
+    def test_too_broad_roots_are_refused_without_git(self):
+        home = Path(os.environ.get("HOME") or self.base).resolve()
+        for broad in (Path(home.anchor), home, home.parent):
+            result, calls = self.count_processes(lambda: project.missing_historical_files(broad, ["old.py"]))
+            self.assertEqual((result, calls), (set(), []))
+
+    def test_no_cross_project_data_and_inherited_git_variables_are_ignored(self):
+        self.repo(["mine.py"])
+        other = self.base / "other"
+        other.mkdir()
+        self.repo(["theirs.py"], root=other)
+        (self.root / "mine.py").unlink()
+        (other / "theirs.py").unlink()
+        self.assertEqual(self.missing("theirs.py", "mine.py"), {"mine.py"})
+        env = {"GIT_DIR": str(other / ".git"), "GIT_WORK_TREE": str(other)}
+        with patch.dict(os.environ, env):
+            self.assertEqual(self.missing("theirs.py", "mine.py"), {"mine.py"})
+
+    def test_git_failure_and_garbage_output_yield_nothing(self):
+        self.repo(["old.py"])
+        (self.root / "old.py").unlink()
+        for output in (None, "", "blob", "blob\nblob\nblob", "oops"):
+            with patch.object(project, "_git", return_value=output):
+                self.assertEqual(self.missing("old.py"), set())
+        with patch.object(project.subprocess, "run", side_effect=OSError):
+            self.assertEqual(self.missing("old.py"), set())
+
+    def test_nothing_is_printed_and_only_the_given_strings_are_returned(self):
+        import contextlib
+        import io
+        self.repo(["old.py"])
+        (self.root / "old.py").unlink()
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            result = self.missing("old.py", "no/such.py")
+            project.missing_historical_files(self.base / "absent", ["old.py"])
+        self.assertEqual((out.getvalue(), err.getvalue()), ("", ""))
+        self.assertEqual(result, {"old.py"})
+        self.assertTrue(all(type(item) is str for item in result))
+        self.assertNotIn(self.git("rev-parse", "HEAD"), repr(result))
+
+
 class ProjectTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -303,6 +585,184 @@ class ProjectTests(unittest.TestCase):
         rules[:] = before
         self.assertEqual(verdicts(), [True, True, False, False])
         self.assertEqual(rules[2]["until"]["tip"], before[2]["until"]["tip"])
+
+
+class ProjectBoundaryTests(unittest.TestCase):
+    """Non-Git isolation under a synthetic home. Nothing here touches the real home or root."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.base = Path(temp.name).resolve()
+        self.home = self.base / "home"
+        self.mine = self.home / "mine"
+        self.sibling = self.home / "sibling"
+        for folder in (self.mine / "app" / "deep", self.sibling / "app"):
+            folder.mkdir(parents=True)
+        env = {k: v for k, v in os.environ.items() if k != "CLAUDE_PROJECT_DIR" and not k.startswith("GIT_")}
+        env["HOME"] = str(self.home)
+        patcher = patch.dict(os.environ, env, clear=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def hint(self, value):
+        patcher = patch.dict(os.environ, {"CLAUDE_PROJECT_DIR": str(value)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def git(self, folder, *args):
+        subprocess.run(["git", "-C", str(folder), "-c", "user.name=Demo", "-c", "user.email=demo@example.invalid",
+                        "-c", "commit.gpgsign=false", *args], stdin=subprocess.DEVNULL, capture_output=True, check=True)
+
+    def populate(self, folder):
+        (folder / ".accord").mkdir(exist_ok=True)
+        (folder / ".accord" / "memory.json").write_text("{}")
+
+    def home_entries(self):
+        return sorted(path.name for path in self.home.iterdir())
+
+    def assert_refused(self, target):
+        with patch.object(project, "_git", side_effect=AssertionError("Git must not be consulted")):
+            with self.assertRaises(project.StorageDisabled) as caught:
+                project_root(target)
+            with self.assertRaises(project.StorageDisabled):
+                storage_dir(target)
+        self.assertNotIn(str(self.base), str(caught.exception))
+
+    def test_exported_directory_is_the_boundary_for_nested_cwds(self):
+        self.hint(self.mine)
+        for cwd in (self.mine, self.mine / "app", self.mine / "app" / "deep"):
+            self.assertEqual(project_root(cwd), self.mine)
+        self.assertEqual(storage_dir(project_root(self.mine / "app")), self.mine / ".accord")
+        self.assertEqual(self.home_entries(), ["mine", "sibling"])
+
+    def test_siblings_never_share_a_ledger_and_nothing_lands_in_home(self):
+        self.hint(self.mine)
+        mine = storage_dir(project_root(self.mine / "app"))
+        # The reported failure: a cwd outside the exported project must not fall back to home.
+        other = project_root(self.sibling / "app")
+        self.assertEqual(other, self.sibling / "app")
+        self.assertNotEqual(storage_dir(other), mine)
+        self.hint(self.sibling)
+        self.assertEqual(project_root(self.sibling / "app"), self.sibling)
+        self.assertNotEqual(storage_dir(project_root(self.sibling)), mine)
+        self.assertFalse((self.home / ".accord").exists())
+        self.assertEqual(self.home_entries(), ["mine", "sibling"])
+
+    def test_populated_nested_project_wins_inside_the_trusted_directory_only(self):
+        self.hint(self.mine)
+        self.populate(self.mine / "app")
+        self.assertEqual(project_root(self.mine / "app" / "deep"), self.mine / "app")
+        self.assertEqual(project_root(self.mine), self.mine)
+        # An empty marker (an interrupted first write) does not split the project.
+        (self.mine / "app" / "deep" / ".accord").mkdir()
+        (self.mine / "app" / "deep" / ".accord" / "lock").touch()
+        self.assertEqual(project_root(self.mine / "app" / "deep"), self.mine / "app")
+        # A ledger above the trusted directory is outside the boundary.
+        outer = self.base / "outer"
+        inner = outer / "inner" / "src"
+        inner.mkdir(parents=True)
+        self.populate(outer)
+        self.hint(outer / "inner")
+        self.assertEqual(project_root(inner), outer / "inner")
+
+    def test_without_a_hint_markers_give_nested_continuity_but_stop_at_home(self):
+        deep = self.mine / "app" / "deep"
+        self.assertEqual(project_root(deep), deep)
+        (self.mine / ".accord").mkdir()
+        self.assertEqual(project_root(deep), self.mine)  # an empty marker still gives continuity
+        (self.mine / "app" / ".accord").mkdir()
+        (self.mine / "app" / ".accord" / "lock").touch()
+        self.assertEqual(project_root(deep), self.mine / "app")  # nearest empty marker
+        self.populate(self.mine)
+        self.assertEqual(project_root(deep), self.mine)  # populated beats empty
+        # A ledger planted at home itself is never adopted.
+        self.populate(self.home)
+        self.assertEqual(project_root(self.sibling / "app"), self.sibling / "app")
+
+    def test_unusable_exported_directories_are_ignored(self):
+        file = self.base / "file.txt"
+        file.write_text("x")
+        deep = self.mine / "app" / "deep"
+        cases = {"relative": "mine", "missing": str(self.base / "gone"), "file": str(file), "empty": "",
+                 "unrelated": str(self.sibling), "home": str(self.home), "root": "/", "ancestor": str(self.base)}
+        for name, value in cases.items():
+            with self.subTest(hint=name), patch.dict(os.environ, {"CLAUDE_PROJECT_DIR": value}):
+                self.assertEqual(project_root(deep), deep)
+        with patch.dict(os.environ, {"CLAUDE_PROJECT_DIR": str(deep)}):
+            self.assertEqual(project_root(self.mine / "app"), self.mine / "app")  # does not enclose the cwd
+
+    def test_symlinked_hint_resolves_to_the_real_directory(self):
+        link = self.base / "link"
+        link.symlink_to(self.mine)
+        self.hint(link)
+        self.assertEqual(project_root(link / "app"), self.mine)
+        self.assertEqual(project_root(self.mine / "app"), self.mine)
+
+    def test_home_root_and_ancestors_are_refused_before_any_marker_is_read(self):
+        self.populate(self.home)
+        self.git(self.home, "init", "-q")
+        (self.home / "note.txt").write_text("x")
+        before = sorted(str(path.relative_to(self.base)) for path in self.base.rglob("*"))
+        for target in (self.home, self.home / "note.txt", self.base, Path("/")):
+            with self.subTest(target=target.name or "root"):
+                self.assert_refused(target)
+        self.hint(self.home)
+        self.assert_refused(self.home)
+        self.assertEqual(sorted(str(path.relative_to(self.base)) for path in self.base.rglob("*")), before)
+
+    def test_home_as_git_toplevel_is_refused_not_used_as_a_global_ledger(self):
+        self.git(self.home, "init", "-q")
+        self.hint(self.mine)
+        with self.assertRaises(project.StorageDisabled):
+            project_root(self.mine / "app")
+        with self.assertRaises(project.StorageDisabled):
+            storage_dir(self.mine)
+        self.assertFalse((self.home / ".git" / "accord").exists())
+        with patch.object(project, "_git", return_value=str(self.home)):
+            with self.assertRaises(project.StorageDisabled):
+                project_root(self.mine / "app")
+            with self.assertRaises(project.StorageDisabled):
+                storage_dir(self.mine)
+
+    def test_ordinary_git_projects_keep_precedence_over_hints_and_markers(self):
+        self.git(self.mine, "init", "-q", "-b", "main")
+        self.git(self.mine, "commit", "--allow-empty", "-qm", "initial")
+        self.populate(self.mine / "app")
+        for hint in (self.mine, self.sibling, self.base / "missing"):
+            with self.subTest(hint=hint.name), patch.dict(os.environ, {"CLAUDE_PROJECT_DIR": str(hint)}):
+                self.assertEqual(project_root(self.mine / "app" / "deep"), self.mine)
+        self.assertEqual(storage_dir(self.mine), self.mine / ".git" / "accord")
+        nested = self.mine / "app" / "tool"
+        nested.mkdir()
+        self.git(nested, "init", "-q")
+        self.hint(self.mine)
+        self.assertEqual(project_root(nested), nested)
+
+    def test_linked_worktrees_stay_separate_checkouts_under_a_fake_home(self):
+        self.git(self.mine, "init", "-q", "-b", "main")
+        self.git(self.mine, "commit", "--allow-empty", "-qm", "initial")
+        worktree = self.home / "mine-linked"
+        self.git(self.mine, "worktree", "add", "-q", "-b", "linked", str(worktree))
+        (worktree / "src").mkdir()
+        self.hint(self.mine)
+        self.assertEqual(project_root(worktree / "src"), worktree)
+        self.assertNotEqual(storage_dir(worktree), storage_dir(self.mine))
+        self.assertEqual(project_root(self.mine / "app"), self.mine)
+
+    def test_synthetic_home_outside_the_project_and_projects_under_system_temp(self):
+        elsewhere = self.base / "elsewhere"
+        (elsewhere / "src").mkdir(parents=True)
+        self.hint(elsewhere)
+        self.assertEqual(project_root(elsewhere / "src"), elsewhere)
+        self.assertEqual(storage_dir(elsewhere), elsewhere / ".accord")
+        self.assertFalse((self.home / ".accord").exists())
+
+    def test_unusable_home_values_still_protect_the_filesystem_root(self):
+        for value in ("", "relative/home", str(self.base / "absent")):
+            with self.subTest(home=value), patch.dict(os.environ, {"HOME": value}):
+                self.assert_refused(Path("/"))
+                self.assertEqual(project_root(self.mine), self.mine)
 
 
 if __name__ == "__main__":

@@ -11,7 +11,9 @@ import secrets
 import tempfile
 
 from privacy import contains_known_secret, known_secret_values, safe_command, safe_path, safe_text
-from project import anchor_stale, capture_anchor, condition_met, git_evidence, make_condition, storage_dir
+from project import (
+    StorageDisabled, anchor_stale, capture_anchor, condition_met, git_evidence, make_condition, storage_dir,
+)
 
 
 class LedgerError(ValueError):
@@ -39,7 +41,10 @@ def _read(directory):
 
 @contextlib.contextmanager
 def transaction(root):
-    directory = storage_dir(root)
+    try:
+        directory = storage_dir(root)  # Refuses home, root and ancestors before anything is created.
+    except StorageDisabled as exc:
+        raise LedgerError(str(exc)) from None
     if directory.is_symlink():
         raise LedgerError("Refusing a symlinked Accord directory.")
     directory.mkdir(mode=0o700, exist_ok=True)
@@ -131,7 +136,11 @@ def _validated(root, data):
         raise LedgerError("The command guard needs a recognized, literal development command.")
     if guard != "command" and command:
         raise LedgerError("Only command guards accept a command.")
-    if until_value and not safe_text(until_value, 120):
+    if until_kind in ("file_exists", "file_missing"):
+        # File conditions are paths, not prose: use the same literal rules as scope and anchor.
+        if until_value and not (isinstance(until_value, str) and len(until_value) <= 120 and safe_path(until_value)):
+            raise LedgerError("The end condition contains unsupported material.")
+    elif until_value and not safe_text(until_value, 120):
         raise LedgerError("The end condition contains unsupported material.")
     values = known_secret_values(root)
     strings = [topic, summary, reason, scope, speaker, *cues, anchor, command, until_value]

@@ -7,6 +7,7 @@ from collections import Counter
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import date, datetime, timezone
+from itertools import islice
 from pathlib import Path
 
 from privacy import safe_path, safe_text
@@ -140,16 +141,89 @@ def git_evidence(root, rules):
         _CURRENT_EVIDENCE.reset(token)
 
 
+class StorageDisabled(ValueError):
+    """Project storage is refused here. The message is fixed and names no path."""
+
+    def __init__(self):
+        super().__init__("Accord storage is disabled for this directory.")
+
+
+def _homes():
+    """Resolved home directories to protect: the HOME variable and the account's own."""
+    candidates = [os.environ.get("HOME")]
+    try:
+        import pwd
+        candidates.append(pwd.getpwuid(os.getuid()).pw_dir)
+    except (ImportError, KeyError, OSError):
+        pass
+    homes = set()
+    for value in candidates:
+        if isinstance(value, str) and os.path.isabs(value):
+            try:
+                homes.add(Path(value).resolve())
+            except (OSError, RuntimeError):
+                pass
+    return homes
+
+
+def _too_broad(path):
+    """True for the filesystem root, a home directory, or any ancestor of a home."""
+    path = Path(path)
+    return path == Path(path.anchor) or any(path == home or path in home.parents for home in _homes())
+
+
+def _usable_hint(path):
+    """The exported project directory when it is a trustworthy boundary enclosing path."""
+    value = os.environ.get("CLAUDE_PROJECT_DIR")
+    if not isinstance(value, str) or not value or "\0" in value or not os.path.isabs(value):
+        return None
+    try:
+        hint = Path(value).resolve(strict=True)
+        if not hint.is_dir() or _too_broad(hint):
+            return None
+    except (OSError, RuntimeError):
+        return None
+    return hint if path == hint or hint in path.parents else None
+
+
+def _populated(directory):
+    marker = directory / ".accord"
+    return marker.is_dir() and not marker.is_symlink() and os.path.lexists(marker / "memory.json")
+
+
 def project_root(cwd):
-    """Prefer this worktree, then the nearest non-Git project with a ledger."""
+    """Prefer this worktree, then a trusted launch directory, then the nearest non-Git ledger.
+
+    Raises StorageDisabled for the filesystem root, a home directory or an
+    ancestor of one, before any marker there is looked at.
+    """
     path = Path(cwd).resolve()
+    if _too_broad(path):
+        raise StorageDisabled()
     if path.is_file():
         path = path.parent
+        if _too_broad(path):
+            raise StorageDisabled()
     top = _git(path, "rev-parse", "--show-toplevel")
     if top:
-        return Path(top).resolve()
+        top = Path(top).resolve()
+        if _too_broad(top):
+            raise StorageDisabled()
+        return top
+    hint = _usable_hint(path)
+    if hint:
+        # Inside the trusted project: a populated nested project is its own
+        # boundary, otherwise the whole launch directory shares one ledger.
+        for parent in (path, *path.parents):
+            if _populated(parent):
+                return parent
+            if parent == hint:
+                break
+        return hint
     nearest_marker = None
     for parent in (path, *path.parents):
+        if _too_broad(parent):
+            break
         marker = parent / ".accord"
         if marker.is_dir() and not marker.is_symlink():
             # An interrupted first write can leave only a lock. Such markers
@@ -165,8 +239,19 @@ def project_root(cwd):
 def storage_dir(root):
     """Return a dedicated directory specific to this checkout without creating it."""
     root = Path(root).resolve()
+    if root.is_file():
+        root = root.parent
+    if _too_broad(root):
+        raise StorageDisabled()
     git_dir = _git(root, "rev-parse", "--absolute-git-dir")
-    directory = Path(git_dir) / "accord" if git_dir else root / ".accord"
+    if git_dir:
+        git_dir = Path(git_dir)
+        # A checkout whose Git directory is a home's own would be a global ledger.
+        if _too_broad(git_dir) or (git_dir.name == ".git" and _too_broad(git_dir.parent.resolve())):
+            raise StorageDisabled()
+        directory = git_dir / "accord"
+    else:
+        directory = root / ".accord"
     if directory.is_symlink():
         raise ValueError("Memory directory must not be a symbolic link.")
     return directory
@@ -227,6 +312,86 @@ def anchor_stale(root, anchor):
         return bool(anchor.get("tracked") and not _tracked(root, anchor["path"]))
     except (KeyError, TypeError, OSError, ValueError):
         return True
+
+
+# Fixed caps for missing_historical_files: references read from the caller, and
+# commits searched (HEAD plus eleven earlier first-parent commits).
+_HISTORY_REFERENCES = 24
+_HISTORY_COMMITS = 12
+
+
+def _absent_candidates(root, paths):
+    """Safe, canonical, physically absent references, without any Git call."""
+    if paths is None or isinstance(paths, (str, bytes, bytearray)):
+        return []
+    found = []
+    for value in islice(paths, _HISTORY_REFERENCES):
+        if not isinstance(value, str) or value == "." or value in found or not safe_path(value):
+            continue
+        try:
+            path = _project_path(root, value)
+            # A symlinked parent would make Git's path and this entry differ.
+            if path.resolve().relative_to(root).as_posix() != value:
+                continue
+            os.lstat(path)
+        except FileNotFoundError:
+            found.append(value)
+        except (OSError, RuntimeError, ValueError):
+            pass  # Uncertain: no claim. An existing entry (even dangling) never qualifies.
+    return found
+
+
+def _staged_files(listing, candidates):
+    """Candidates whose only index entry is a plain file or symlink (stage 0).
+
+    Parses "<mode> <oid> <stage>\\t<path>" records. Gitlinks, trees, unmerged
+    stages, other paths and anything unparseable make no claim.
+    """
+    stages = {}
+    for record in (listing or "").split("\0"):
+        match = re.fullmatch(r"([0-7]{6}) [0-9a-f]{40,64} ([0-3])\t(.+)", record)
+        if match:
+            stages.setdefault(match.group(3), []).append((match.group(1), match.group(2)))
+    return {value for value in candidates if value in stages
+            and all(mode in ("100644", "100755", "120000") and stage == "0" for mode, stage in stages[value])}
+
+
+def missing_historical_files(root, paths):
+    """Return the given paths that are absent now but were tracked files in recent history.
+
+    Only the first 24 references are read. Git is asked with a constant number
+    of calls: the checkout's top level, one first-parent walk of at most 12
+    commits (HEAD and 11 earlier), and one batched object-type lookup of
+    "<commit>:<path>". Only a blob at that exact commit and path counts, so
+    directories, never-tracked future files and older deletions give no claim.
+    Before the first commit, the index is the evidence. File contents are never
+    read, and any failure or malformed input yields an empty set.
+    """
+    try:
+        root = Path(root).resolve()
+        if _too_broad(root) or not root.is_dir():
+            return set()
+        candidates = _absent_candidates(root, paths)
+        if not candidates:
+            return set()
+        top = _git(root, "rev-parse", "--show-toplevel")
+        if not top or Path(top).resolve() != root:
+            return set()
+        listing = _git(root, "rev-list", "--first-parent", "--max-count=%d" % _HISTORY_COMMITS, "HEAD")
+        commits = [oid for oid in (listing or "").split() if _valid_oid(oid)][:_HISTORY_COMMITS]
+        if not commits:
+            # No history yet: a file staged before the first commit is still tracked.
+            return _staged_files(_git(root, "ls-files", "--stage", "-z", "--cached", "--", *candidates),
+                                 candidates)
+        queries = [oid + ":" + value for oid in commits for value in candidates]
+        answer = _git(root, "cat-file", "--batch-check=%(objecttype)",
+                      input_data=os.fsencode("".join(query + "\n" for query in queries)))
+        lines = (answer or "").split("\n")
+        if len(lines) != len(queries):
+            return set()
+        return {query.split(":", 1)[1] for query, line in zip(queries, lines) if line == "blob"}
+    except Exception:
+        return set()
 
 
 def _branch_name(value):

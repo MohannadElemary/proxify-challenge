@@ -69,8 +69,11 @@ _NO_LITERAL_POLICY = re.compile(
     r"(?:credentials?|secrets?|passwords?|tokens?|api keys?)"
     r"(?: (?:in|to) (?:logs|log files|the (?:logs|repository)))?[.!]?", re.I,
 )
-_AUTHZ_PROSE = re.compile(
-    r"(?<=\bkeep )authorization(?= checks in policies when editing (?:a|an|the) )", re.I
+_AUTHZ_NOUN = re.compile(
+    # The public noun pair only: a plain space joins the words, and no header or
+    # assignment delimiter, quote, "header" or "value" may follow or precede.
+    r"(?<![\w:=\"'`.-])authorization(?= checks?(?![\w-])(?![ \t]*[\"'`]?[ \t]*[:=])"
+    r"(?! (?:header|value)\b))", re.I
 )
 
 
@@ -78,9 +81,11 @@ def _credential_text(text):
     # Only remove complete, fully enumerated public instructions or conventional
     # code nouns, never the surrounding words that could contain a literal.
     sentences = re.split(r"(?<=[.!?])\s+|\n+", text.strip())
-    kept = [item for item in sentences if not _NO_LITERAL_POLICY.fullmatch(item.strip())]
-    # Mask only the public word in this one idiom; every other word stays visible.
-    return _TECHNICAL_TERM.sub("identifier", _AUTHZ_PROSE.sub("identifier", " ".join(kept)))
+    # Mask only "authorization" in the noun pair, inside each original sentence or
+    # line, so no pair can be formed across a removed clause or a line break.
+    kept = [_AUTHZ_NOUN.sub("identifier", item) for item in sentences
+            if not _NO_LITERAL_POLICY.fullmatch(item.strip())]
+    return _TECHNICAL_TERM.sub("identifier", " ".join(kept))
 
 
 def _opaque(text):

@@ -387,26 +387,60 @@ class NaturalCredentialTests(unittest.TestCase):
 
 
 class AuthorizationProseTests(unittest.TestCase):
-    PROSE = "Keep authorization checks in policies when editing a training plan."
+    PROSE = (
+        "Keep authorization checks in policies when editing a training plan.",
+        "Run an authorization check before changing bookings",
+        "Project policies own authorization checks",
+        "Authorization checks belong in the service layer",
+        "Upkeep authorization checks in policies when editing a training plan.",
+    )
     STILL_BLOCKED = (
         "Authorization",
         "Authorization: abc",
         "Authorization abc",
+        "Authorization: x",
+        "Authorization: checks",
         "Authorization: checks in policies",
+        "Authorization=checks",
+        "authorization = check",
+        '{"Authorization": "checks"}',
+        '"Authorization": "check"',
+        "Authorization: check",
+        "Authorization checks: abc",
+        "Authorization checks = abc",
+        'Authorization checks": "abc"',
         "Authorization checks header",
         "Authorization checks header value",
-        "Keep authorization checks in policies",
+        "Authorization check value",
+        "Authorization:\nchecks in policies",
+        "Authorization\nchecks",
+        "Authorization\nchecks in policies",
+        "Authorization\r\ncheck",
+        "Never log credentials. Authorization\nchecks",
+        "Authorization:\tchecks",
         "Authorization: checks in policies when editing a training plan.",
         "Keep authorization checks in policies when editing a training plan. Authorization: abc",
         "Authorization: abc\nKeep authorization checks in policies when editing a training plan.",
+        "Run an authorization check. Authorization: abc",
+        "Authorization: abc Authorization: def",
+        "Authorization checks in policies. Authorization abc",
         "Keep authorization checks in policies when editing the password thyme.",
         "Keep authorization checks in policies when editing the token thyme.",
-        "Upkeep authorization checks in policies when editing a training plan.",
+        "Run an authorization check with the bearer thyme",
+        "Authorization checks use the api key thyme",
+        "Run an authorization check; password is cat",
     )
 
     def test_plain_prose_passes_both_layers(self):
-        self.assertTrue(safe_text(self.PROSE))
-        self.assertFalse(sensitive_input(self.PROSE))
+        for text in self.PROSE:
+            with self.subTest(text=text):
+                self.assertTrue(safe_text(text))
+                self.assertFalse(sensitive_input(text))
+
+    def test_multiline_prose_passes_raw_input_check(self):
+        text = "Add an authorization check to the booking service.\nAuthorization checks live in policies."
+        self.assertFalse(sensitive_input(text))
+        self.assertTrue(sensitive_input(text, {"booking"}))
 
     def test_header_and_loose_forms_still_block_both_layers(self):
         for text in self.STILL_BLOCKED:
@@ -415,8 +449,13 @@ class AuthorizationProseTests(unittest.TestCase):
                 self.assertTrue(sensitive_input(text))
 
     def test_known_literal_still_blocks_prose(self):
-        self.assertTrue(sensitive_input(self.PROSE, {"policies"}))
-        self.assertTrue(sensitive_input(self.PROSE, {"training"}))
+        for text in self.PROSE:
+            for literal in ("authorization", "checks", "policies", "bookings", "layer"):
+                if literal in text.casefold():
+                    with self.subTest(text=text, literal=literal):
+                        self.assertTrue(sensitive_input(text, {literal}))
+        self.assertTrue(sensitive_input(self.PROSE[0], {"training plan"}))
+        self.assertFalse(sensitive_input(self.PROSE[0], {"unrelated-literal"}))
 
 
 if __name__ == "__main__":

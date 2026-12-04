@@ -1,11 +1,17 @@
 {
-  "name": "never-say-it-twice",
-  "owner": { "name": "Your name" },
+  "name": "accord",
+  "owner": {
+    "name": "MohannadElemary"
+  },
   "plugins": [
     {
-      "name": "never-say-it-twice",
+      "name": "accord",
       "source": "./solution",
-      "description": "My entry for the Never say it twice challenge."
+      "version": "0.1.0",
+      "description": "Project memory for Claude Code: keeps decisions made in passing with who, when and why, ends them when their condition is met, recalls them where they apply, learns command fixes, and blocks a rule broken twice."
     }
-  ]
+  ],
+  "metadata": {
+    "description": "A local project memory plugin for Claude Code."
+  }
 }

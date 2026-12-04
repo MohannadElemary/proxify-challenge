@@ -43,6 +43,21 @@ class ProjectTests(unittest.TestCase):
         (child / ".accord").mkdir()
         self.assertEqual(project_root(child), child)
 
+    def test_empty_non_git_marker_does_not_hide_an_established_parent(self):
+        child = self.root / "app"
+        grandchild = child / "module"
+        grandchild.mkdir(parents=True)
+        parent_store = self.root / ".accord"
+        child_store = child / ".accord"
+        parent_store.mkdir()
+        child_store.mkdir()
+        (child_store / "lock").touch()
+        self.assertEqual(project_root(grandchild), child)
+        (parent_store / "memory.json").write_text("{}")
+        self.assertEqual(project_root(grandchild), self.root)
+        (child_store / "memory.json").write_text("{}")
+        self.assertEqual(project_root(grandchild), child)
+
     def test_checkouts_and_nested_repos_are_isolated(self):
         self.init_repo()
         worktree = self.root.parent / "other worktree"
@@ -107,6 +122,15 @@ class ProjectTests(unittest.TestCase):
         unknown = make_condition(self.root, "branch_merged", "redesign")
         self.assertFalse(condition_met(self.root, unknown))
 
+    def test_human_milestones_stay_pending_and_reject_private_names(self):
+        milestone = make_condition(self.root, "milestone", "Design approves the new checkout")
+        self.assertEqual(milestone, {"kind": "milestone", "value": "Design approves the new checkout"})
+        (self.root / "Design approves the new checkout").touch()
+        self.assertFalse(condition_met(self.root, milestone))
+        for name in ("", "X" * 101, "1234", "first\nsecond", "password is rose"):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                make_condition(self.root, "milestone", name)
+
     def test_merge_requires_proof_and_survives_source_deletion(self):
         self.init_repo()
         self.git("switch", "-qc", "feature/redesign")
@@ -118,6 +142,9 @@ class ProjectTests(unittest.TestCase):
         self.git("commit", "--allow-empty", "-qm", "unrelated")
         self.git("branch", "-m", "feature/redesign", "renamed")
         self.assertFalse(condition_met(self.root, expiry))
+        self.git("branch", "feature/redesign")
+        self.assertFalse(condition_met(self.root, expiry))
+        self.git("branch", "-d", "feature/redesign")
         self.git("merge", "-q", "--no-ff", "renamed", "-m", "merge")
         self.git("branch", "-d", "renamed")
         self.assertTrue(condition_met(self.root, expiry))

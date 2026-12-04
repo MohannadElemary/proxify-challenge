@@ -20,7 +20,7 @@ _NAMED_CREDENTIAL = re.compile(
     r"\b(?:key|pin|one[- ]time code|verification code)\s*(?:is\b|=|:|was\b|will be\b)\s*\S+", re.I
 )
 _SECRET_SHAPES = re.compile(
-    r"(?:sk[-_](?:ant[-_])?[a-zA-Z0-9_-]{8,}|gh[pousr]_[a-zA-Z0-9]{8,}|"
+    r"(?:(?<![a-zA-Z0-9])sk[-_](?:ant[-_])?[a-zA-Z0-9_-]{8,}|gh[pousr]_[a-zA-Z0-9]{8,}|"
     r"github_pat_|npm_[A-Za-z0-9]{8,}|xox[abprs]-|xapp-\d-|(?:AKIA|ASIA)[A-Z0-9]{12,}|"
     r"AIza[A-Za-z0-9_-]{12,}|glpat-|(?:pk|rk|sk)_(?:live|test)_|"
     r"-----BEGIN |eyJ[A-Za-z0-9_-]+\.eyJ|[a-fA-F0-9]{24,}|\b\d{8,}\b)"
@@ -46,14 +46,17 @@ _PASTED = re.compile(
 
 def _opaque(text):
     for word in re.findall(r"[a-zA-Z0-9_+/=-]{16,}", text):
-        # Check individual components, so a long random suffix in a short
-        # filename or URL cannot hide inside several predictable path segments.
         pieces = re.split(r"[/_-]", word)
-        # Separators in paths and prose can make predictable words look
-        # random as a group. Also check the whole token for opaque encodings.
-        if (len(pieces) > 1 and any(c.isdigit() for c in word) and
-                sum(c.isupper() for c in word) >= 3 and len(word) >= 24):
-            pieces.append(word)
+        # A random temporary-directory suffix and an ordinary uppercase
+        # filename are independent. Estimate opacity per path component.
+        # Preserve detection of complete padded or plus-bearing base64 text.
+        components = word.split("/")
+        if "/" in word and ("+" in word or "=" in word):
+            components.append(word)
+        for component in components:
+            if (len(component) >= 24 and re.search(r"[/_-]", component) and
+                    any(c.isdigit() for c in component) and sum(c.isupper() for c in component) >= 3):
+                pieces.append(component)
         for part in pieces:
             if len(part) < 16:
                 continue
@@ -129,6 +132,15 @@ def safe_command(value):
 _DOTENV_KEY = re.compile(r"^\s*(?:export\s+)?[A-Za-z_][\w.:-]*\s*=\s*(.*)$")
 
 
+def _quote_end(line, quote):
+    escaped = False
+    for offset, char in enumerate(line):
+        if not escaped and char == quote:
+            return offset
+        escaped = not escaped and char == "\\"
+    return -1
+
+
 def _dotenv_values(data):
     """Read dotenv assignments as data. Never evaluate expansion or shell syntax."""
     values = set()
@@ -143,14 +155,14 @@ def _dotenv_values(data):
             pieces = []
             current = value[1:]
             while True:
-                end = re.search(r"(?<!\\)" + re.escape(quote), current)
-                if end:
-                    pieces.append(current[:end.start()])
+                end = _quote_end(current, quote)
+                if end >= 0:
+                    pieces.append(current[:end])
                     break
                 pieces.append(current)
                 current = next(lines, None)
                 if current is None:
-                    break
+                    raise ValueError("dotenv source contains an unterminated value")
             values.update(piece for piece in pieces if piece)
             value = "\n".join(pieces)
             if quote == '"':

@@ -86,6 +86,15 @@ class LedgerTests(unittest.TestCase):
             self.assertTrue(recall(self.root, state, "Prepare the release notes"))
             self.assertFalse(recall(self.root, state, "Prepare release notes under docs/index.md"))
 
+    def test_global_rules_need_task_evidence_on_a_named_file(self):
+        with transaction(self.root) as state:
+            remember(self.root, state, decision("dashboard-labels", cues=["plot", "dashboard"],
+                summary="Call the dashboard plot dry."))
+            self.assertFalse(recall(self.root, state, "Add a plot to src/harvest.py"))
+            self.assertTrue(recall(self.root, state, "Update the dashboard plot in src/chart.py"))
+            remember(self.root, state, decision("test-runner", cues=["test"], source="observed"))
+            self.assertTrue(recall(self.root, state, "Run our tests"))
+
     def test_all_payload_fields_reject_dotenv_values(self):
         marker = "violet-jam"
         (self.root / ".env").write_text("COLOR=" + marker + "\n")

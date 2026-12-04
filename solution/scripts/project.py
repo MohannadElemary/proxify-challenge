@@ -27,18 +27,25 @@ def _git(cwd, *args):
 
 
 def project_root(cwd):
-    """Return this worktree or the closest marked non-Git project."""
+    """Prefer this worktree, then the nearest non-Git project with a ledger."""
     path = Path(cwd).resolve()
     if path.is_file():
         path = path.parent
     top = _git(path, "rev-parse", "--show-toplevel")
     if top:
         return Path(top).resolve()
+    nearest_marker = None
     for parent in (path, *path.parents):
         marker = parent / ".accord"
         if marker.is_dir() and not marker.is_symlink():
-            return parent
-    return path
+            # An interrupted first write can leave only a lock. Such markers
+            # should not hide a real ledger in an enclosing non-Git project.
+            # A malformed ledger is still a boundary for its own project.
+            if os.path.lexists(marker / "memory.json"):
+                return parent
+            if nearest_marker is None:
+                nearest_marker = parent
+    return nearest_marker or path
 
 
 def storage_dir(root):
@@ -133,7 +140,7 @@ def _tip(root, branch):
     return _ref_tip(root, branch, "refs/heads/") or _ref_tip(root, branch, "refs/remotes/origin/")
 
 
-def _observe_feature(root, condition):
+def _observe_feature(root, condition, target_tip=None):
     """Record the last verifiable feature tip while its ref is available."""
     branch = condition["value"]
     current = _ref_tip(root, branch, "refs/heads/")
@@ -143,6 +150,12 @@ def _observe_feature(root, condition):
         current = _ref_tip(root, branch, "refs/remotes/origin/")
     # A deleted local branch can leave an old origin-tracking ref behind.
     # Keep the locally observed tip as the evidence in that case.
+    previous = condition.get("tip")
+    if (target_tip and current and _valid_oid(previous) and current != previous
+            and _ancestor(root, current, target_tip) and not _ancestor(root, previous, current)):
+        # A renamed/reset feature's old name can be reused at an unrelated
+        # commit already on base. It is no evidence the original work landed.
+        return previous
     if current:
         condition["tip"] = current
     return condition.get("tip")
@@ -176,6 +189,9 @@ def make_condition(root, kind, value):
         _project_path(root, value)
     elif kind == "date":
         _utc_date(value)
+    elif kind == "milestone":
+        if not safe_text(value, 100) or not any(character.isalpha() for character in value):
+            raise ValueError("Expected a short, plain milestone name.")
     elif kind == "branch_merged":
         if not _branch_name(value):
             raise ValueError("Expected a local branch name.")
@@ -211,12 +227,15 @@ def condition_met(root, condition):
             return kind == "file_exists"
         if kind == "date":
             return datetime.now(timezone.utc).date() >= _utc_date(value)
+        if kind == "milestone":
+            # Only an explicit human report can confirm a non-observable event.
+            return False
         if kind == "branch_merged":
             target = condition.get("target")
             if not _branch_name(value) or not _branch_name(target) or value == target:
                 return False
             target_tip = _tip(root, target)
-            tip = _observe_feature(root, condition)
+            tip = _observe_feature(root, condition, target_tip)
             if not target_tip or not _valid_oid(tip):
                 return False
             # A newly cut feature already points into base history. It needs

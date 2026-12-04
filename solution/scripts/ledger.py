@@ -67,12 +67,21 @@ def transaction(root):
                     os.unlink(filename)
 
 
-def normalize_words(text):
-    return set(re.findall(r"[a-z0-9]+", text.lower())) - {
+_STOP_WORDS = {
         "the", "and", "this", "that", "what", "when", "with", "for", "from", "can",
         "please", "use", "our", "should", "project", "files", "file", "are", "was",
         "because", "would", "have", "about", "only", "your", "work", "does", "which",
-    }
+        "a", "an", "as", "by", "do", "has", "how", "in", "is", "it", "of", "on",
+        "or", "so", "to", "we", "were", "will", "you", "here", "i", "me", "my",
+}
+_FORMS = {"tests": "test", "testing": "test", "checks": "check", "checking": "check",
+          "edits": "edit", "editing": "edit", "builds": "build", "building": "build",
+          "changes": "change", "rules": "rule", "decisions": "decision", "notes": "note"}
+
+
+def normalize_words(text):
+    words = set(re.findall(r"[^\W_]+", text.casefold())) - _STOP_WORDS
+    return {_FORMS.get(word, word) for word in words}
 
 
 def within(path, scope):
@@ -192,7 +201,16 @@ def forget(state, ident):
     return False
 
 
-def recall(root, state, prompt="", paths=(), limit=4):
+def retire(state, ident):
+    """Close on explicit human confirmation. Repeated confirmations are idempotent."""
+    for rule in state["rules"]:
+        if rule["id"] == ident:
+            rule.setdefault("retired_at", utcnow())
+            return True
+    return False
+
+
+def recall(root, state, prompt="", paths=(), limit=4, cwd_scope=None):
     """Rank a bounded subset. An explicit path outside a rule's scope rules it out."""
     words = normalize_words(prompt)
     ranked = []
@@ -206,21 +224,32 @@ def recall(root, state, prompt="", paths=(), limit=4):
                 "/" in candidate or (Path(root) / candidate).exists()
             ):
                 paths.append(candidate)
+    named_paths = bool(paths)
+    if not paths and cwd_scope and cwd_scope != "." and safe_path(cwd_scope):
+        paths.append(cwd_scope)
     for rule in state["rules"]:
         if rule.get("retired_at") or status(root, rule) != "active":
             continue
         scope = rule["scope"]
         hit_path = scope != "." and any(within(p, scope) for p in paths)
         named_scope = scope != "." and bool(re.search(r"(?<![\w./-])" + re.escape(scope.lower()) + r"(?=$|[/\s.,!?:)`])", prompt_lower))
-        cues = normalize_words(" ".join([rule["topic"], *rule["cues"]]))
+        condition = rule.get("until", {})
+        condition_words = normalize_words(condition.get("value", ""))
+        topic_words = normalize_words(rule["topic"])
+        cues = normalize_words(" ".join(rule["cues"])) | topic_words | condition_words
         cue_hits = len(cues & words)
+        if scope == "." and named_paths and rule["source"] != "observed" and cue_hits < 2:
+            # Shared vocabulary ("plot" in two unrelated tasks) is weak evidence
+            # when a message already identifies a concrete file it wants to change.
+            if not (topic_words and topic_words <= words):
+                continue
         if scope != "." and not (hit_path or named_scope):
             if paths or not cue_hits:
                 continue
             path_words = normalize_words(scope)
             # A task may be clearly named even when the affected file isn't.
             task_phrase = any(len(normalize_words(cue)) >= 2 and cue.casefold() in prompt_lower for cue in rule["cues"])
-            if not ((path_words & words) or task_phrase):
+            if not ((path_words & words) or task_phrase or len(condition_words & words) >= 2):
                 continue
         content_hits = len(normalize_words(rule["summary"] + " " + rule["reason"]) & words)
         score = 12 * hit_path + 10 * named_scope + 4 * cue_hits + min(content_hits, 3)

@@ -1,5 +1,28 @@
 {
-  "name": "never-say-it-twice",
+  "name": "accord",
   "version": "0.1.0",
-  "description": "My entry for the Never say it twice challenge."
+  "description": "Project memory for Claude Code: keeps decisions made in passing with who, when and why, ends them when their condition is met, recalls them where they apply, learns command fixes, and blocks a rule broken twice.",
+  "author": {
+    "name": "MohannadElemary"
+  },
+  "keywords": [
+    "memory",
+    "decisions",
+    "hooks",
+    "mcp",
+    "claude-md"
+  ],
+  "mcpServers": {
+    "accord": {
+      "type": "stdio",
+      "command": "python3",
+      "args": [
+        "-B",
+        "${CLAUDE_PLUGIN_ROOT}/scripts/accord_mcp.py"
+      ]
+    }
+  },
+  "network": {
+    "hosts": []
+  }
 }

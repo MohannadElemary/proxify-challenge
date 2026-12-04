@@ -14,8 +14,12 @@ def main():
     parser.add_argument("--location", action="store_true", help="print the local ledger path")
     args = parser.parse_args()
     root = project_root(args.project)
+    path = storage_dir(root) / "memory.json"
     if args.location:
-        print(storage_dir(root) / "memory.json")
+        print(path)
+        return
+    if not path.exists():
+        print("No matching decisions.")
         return
     with transaction(root) as state:
         refresh(root, state)

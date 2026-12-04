@@ -33,16 +33,23 @@ REMEMBER_SCHEMA = {
         "topic": {"type": "string", "pattern": "^[a-z][a-z0-9-]{0,59}$",
                   "description": "Short lowercase slug naming the subject, e.g. billing-page-freeze. "
                                  "The same topic and scope replaces the earlier note."},
-        "summary": dict(_TEXT, maxLength=240, description="The decision in your own plain words."),
-        "reason": dict(_TEXT, maxLength=180, description="Why, as the user gave it. Empty if none was given."),
+        "summary": dict(_TEXT, maxLength=240, description="The decision in plain words. Keep any condition the user gave."),
+        "reason": dict(_TEXT, maxLength=180, description="Why, as the user gave it. Keep it on every retry. Empty if none was given."),
         "scope": dict(_TEXT, maxLength=220, default=".",
-                      description="Narrowest project-relative folder or file it applies to. '.' is project-wide."),
-        "speaker": dict(_TEXT, maxLength=48, default="user", description="Who decided: a name or role."),
+                      description="Narrowest project-relative folder or file it applies to, copied literally "
+                                  "(brackets, parentheses and dots included). Never widen it to fix an error. "
+                                  "'.' is project-wide."),
+        "speaker": dict(_TEXT, maxLength=48, default="user", description="The explicit decision maker, as a name or role, including one the user relays "
+                                  "('the store lead said ...' gives store lead). Keep it on every retry, "
+                                  "correction and replacement. Not who uses a product or a role named only in "
+                                  "the reason. Omit only if no one is identified: then it is user."),
         "source": {"type": "string", "enum": ["user", "observed", "written"], "default": "user",
-                   "description": "user: said in conversation. observed: learned from a result. "
+                   "description": "user: this conversation is where the agreement came from, "
+                                  "even if someone else decided it. observed: learned from a result. "
                                   "written: taken from a project document."},
         "cues": {"type": "array", "maxItems": 8, "items": dict(_TEXT, maxLength=40),
-                 "description": "2 to 6 short words a later request about this would use."},
+                 "description": "2 to 6 short words a later request about this would use. A tricky route "
+                                 "stays in scope or anchor; cues are plain words."},
         "anchor": dict(_TEXT, maxLength=220,
                        description="Optional project-relative file the decision depends on. "
                                    "If it moves or disappears the decision is marked stale."),
@@ -86,12 +93,16 @@ TOOLS = [
          "right folder at the right moment. Call this yourself, before replying, whenever the user states, "
          "agrees to, corrects or revokes a convention, decision or hold-off, even casually and without saying "
          "'remember' (for example: 'we use the shared formatter, it keeps diffs small', 'yes, do that', "
-         "'leave the checkout page alone until the redesign branch is merged'). Do not keep one-off task "
-         "steps, guesses, text already in CLAUDE.md, secrets or personal data.")},
+         "'leave the checkout page alone until the redesign branch is merged'). Name who decided in speaker, "
+         "even when the user relays it ('the store lead said ...'). If a call is rejected for ordinary shape "
+         "(a length, type or field name), fix only that and call again with the same speaker, reason, exact "
+         "scope and conditions. If it is rejected as private, do not retry it or reword it around the check. "
+         "Do not keep one-off task steps, guesses, text already in CLAUDE.md, secrets or personal data.")},
     {"name": "recall", "title": "Find kept decisions", "inputSchema": RECALL_SCHEMA,
      "annotations": {"readOnlyHint": True},
      "description": ("Find decisions Accord kept for this project: before replacing one (to get its id), "
-                     "when the user asks what was agreed, or to review stale and ended ones.")},
+                     "when the user asks what was agreed, or to review stale and ended ones. Results show who "
+                     "decided and why.")},
     {"name": "retire", "title": "Close a completed decision", "inputSchema": FORGET_SCHEMA,
      "description": "Mark a decision ended when the user confirms its milestone was completed. Keeps its provenance for review."},
     {"name": "forget", "title": "Drop a kept decision", "inputSchema": FORGET_SCHEMA,
@@ -102,6 +113,14 @@ TOOLS = [
 
 class ToolError(Exception):
     """A fixed, input-free message returned as an MCP tool error."""
+
+
+class ShapeError(ToolError):
+    """An ordinary argument-shape problem, safe to fix and retry."""
+
+
+RETRY = (" To retry, fix only that and keep the speaker, reason, exact scope and conditions "
+         "the user gave.")
 
 
 def project():
@@ -125,26 +144,26 @@ def _strings(value):
 def _arguments(arguments, schema):
     """Check the shape against the schema; the ledger checks the content."""
     if not isinstance(arguments, dict):
-        raise ToolError("Arguments must be an object.")
+        raise ShapeError("Arguments must be an object.")
     fields = schema["properties"]
     if any(key not in fields for key in arguments):
-        raise ToolError("Unexpected argument. Use only the fields in the tool schema.")
+        raise ShapeError("Unexpected argument. Use only the fields in the tool schema.")
     if any(key not in arguments for key in schema.get("required", ())):
-        raise ToolError("A required argument is missing.")
+        raise ShapeError("A required argument is missing.")
     for key, value in arguments.items():
         kind = fields[key]["type"]
         if kind == "string" and not isinstance(value, str):
-            raise ToolError("Text fields must be strings.")
+            raise ShapeError("Text fields must be strings.")
         if kind == "boolean" and not isinstance(value, bool):
-            raise ToolError("include_inactive must be true or false.")
+            raise ShapeError("include_inactive must be true or false.")
         if kind == "array" and not (isinstance(value, list) and all(isinstance(v, str) for v in value)):
-            raise ToolError("List fields must be lists of strings.")
+            raise ShapeError("List fields must be lists of strings.")
         if kind == "array" and len(value) > fields[key]["maxItems"]:
-            raise ToolError("Too many list items.")
+            raise ShapeError("Too many list items.")
         if kind == "string" and "enum" in fields[key] and value and value not in fields[key]["enum"]:
-            raise ToolError("Use one of the listed values.")
+            raise ShapeError("Use one of the listed values.")
         if kind == "string" and len(value) > fields[key].get("maxLength", 500):
-            raise ToolError("A field is too long.")
+            raise ShapeError("A field is too long.")
     return arguments
 
 
@@ -209,13 +228,21 @@ HANDLERS = {"remember": (REMEMBER_SCHEMA, tool_remember), "recall": (RECALL_SCHE
             "retire": (FORGET_SCHEMA, tool_retire), "forget": (FORGET_SCHEMA, tool_forget)}
 
 
+PRIVATE = ("private", "unsupported", "discarded")
+FIXABLE = ("topic slug", "speaker name", "topic cues")
+
+
 def _safe_message(error, arguments):
     """Pass on a validation sentence only if it repeats none of the caller's input."""
     message = str(error)
     supplied = [s for s in _strings(arguments) if len(s) >= 3]
     if (not message or len(message) > 200 or any(s in message for s in supplied)
             or re.search(r"['\"`/\\]", message)):
-        return "Accord did not keep this. Check the fields and try again."
+        return "Accord did not keep this."
+    if any(word in message for word in PRIVATE):
+        return message + " Do not retry it or reword it to get past the check."
+    if any(word in message for word in FIXABLE):
+        return message + RETRY
     return message
 
 
@@ -227,6 +254,8 @@ def call_tool(params):
     arguments = {} if arguments is None else arguments
     try:
         text, failed = handler(project(), _arguments(arguments, schema)), False
+    except ShapeError as error:
+        text, failed = str(error) + (RETRY if params["name"] == "remember" else ""), True
     except ToolError as error:
         text, failed = str(error), True
     except ValueError as error:  # LedgerError and path or condition checks
